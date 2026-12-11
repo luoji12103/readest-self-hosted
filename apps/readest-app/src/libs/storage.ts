@@ -1,5 +1,10 @@
 import { getAPIBaseUrl, isWebAppPlatform } from '@/services/environment';
 import { AppService } from '@/types/system';
+import {
+  getServerGeneration,
+  isServerGenerationCurrent,
+  type ServerGeneration,
+} from '@/services/runtimeConfig';
 import { getUserID } from '@/utils/access';
 import { fetchWithAuth } from '@/utils/fetch';
 import {
@@ -12,6 +17,11 @@ import {
 } from '@/utils/transfer';
 
 const getStorageApiEndpoint = (path: string) => `${getAPIBaseUrl()}/storage/${path}`;
+
+const assertCurrentServer = (generation: ServerGeneration) => {
+  if (!isServerGenerationCurrent(generation))
+    throw new DOMException('Server changed', 'AbortError');
+};
 
 export const createProgressHandler = (
   totalFiles: number,
@@ -40,6 +50,7 @@ export const uploadFile = async (
   temp = false,
   media?: string,
 ) => {
+  const generation = getServerGeneration();
   try {
     const response = await fetchWithAuth(getStorageApiEndpoint('upload'), {
       method: 'POST',
@@ -57,11 +68,13 @@ export const uploadFile = async (
 
     const { uploadUrl, downloadUrl }: { uploadUrl: string; downloadUrl?: string } =
       await response.json();
+    assertCurrentServer(generation);
     if (isWebAppPlatform()) {
       await webUpload(file, uploadUrl, onProgress);
     } else {
       await tauriUpload(uploadUrl, fileFullPath, 'PUT', onProgress);
     }
+    assertCurrentServer(generation);
     return temp || media ? downloadUrl : undefined;
   } catch (error) {
     console.error('File upload failed:', error);
@@ -85,6 +98,7 @@ export const uploadReplicaFile = async (
   replicaId: string,
   onProgress?: ProgressHandler,
 ) => {
+  const generation = getServerGeneration();
   try {
     const response = await fetchWithAuth(getStorageApiEndpoint('upload'), {
       method: 'POST',
@@ -101,11 +115,13 @@ export const uploadReplicaFile = async (
     });
 
     const { uploadUrl }: { uploadUrl: string } = await response.json();
+    assertCurrentServer(generation);
     if (isWebAppPlatform()) {
       await webUpload(file, uploadUrl, onProgress);
     } else {
       await tauriUpload(uploadUrl, fileFullPath, 'PUT', onProgress);
     }
+    assertCurrentServer(generation);
   } catch (error) {
     console.error('Replica file upload failed:', error);
     if (error instanceof Error) throw error;
@@ -114,8 +130,10 @@ export const uploadReplicaFile = async (
 };
 
 export const batchGetDownloadUrls = async (files: { lfp: string; cfp: string }[]) => {
+  const generation = getServerGeneration();
   try {
     const userId = await getUserID();
+    assertCurrentServer(generation);
     if (!userId) {
       throw new Error('Not authenticated');
     }
@@ -130,6 +148,7 @@ export const batchGetDownloadUrls = async (files: { lfp: string; cfp: string }[]
     });
 
     const { downloadUrls } = await response.json();
+    assertCurrentServer(generation);
     return files.map((file) => {
       const fileKey = `${userId}/${file.cfp}`;
       return {
@@ -153,6 +172,7 @@ type DownloadFileParams = {
   singleThreaded?: boolean;
   skipSslVerification?: boolean;
   onProgress?: ProgressHandler;
+  generation?: ServerGeneration;
 };
 
 export const downloadFile = async ({
@@ -164,11 +184,13 @@ export const downloadFile = async ({
   singleThreaded,
   skipSslVerification,
   onProgress,
+  generation = url ? undefined : getServerGeneration(),
 }: DownloadFileParams) => {
   try {
     let downloadUrl = url;
     if (!downloadUrl) {
       const userId = await getUserID();
+      if (generation) assertCurrentServer(generation);
       if (!userId) {
         throw new Error('Not authenticated');
       }
@@ -187,6 +209,7 @@ export const downloadFile = async ({
     if (!downloadUrl) {
       throw new Error('No download URL available');
     }
+    if (generation) assertCurrentServer(generation);
 
     if (isWebAppPlatform()) {
       const { headers: responseHeaders, blob } = await webDownload(
@@ -194,10 +217,12 @@ export const downloadFile = async ({
         onProgress,
         headers,
       );
-      await appService.writeFile(dst, 'None', await blob.arrayBuffer());
+      const data = await blob.arrayBuffer();
+      if (generation) assertCurrentServer(generation);
+      await appService.writeFile(dst, 'None', data);
       return responseHeaders;
     } else {
-      return await tauriDownload(
+      const responseHeaders = await tauriDownload(
         downloadUrl,
         dst,
         onProgress,
@@ -206,6 +231,8 @@ export const downloadFile = async ({
         singleThreaded,
         skipSslVerification,
       );
+      if (generation) assertCurrentServer(generation);
+      return responseHeaders;
     }
   } catch (error) {
     console.error(`File '${dst}' download failed:`, error);
@@ -214,8 +241,10 @@ export const downloadFile = async ({
 };
 
 export const deleteFile = async (filePath: string) => {
+  const generation = getServerGeneration();
   try {
     const userId = await getUserID();
+    if (!isServerGenerationCurrent(generation)) return;
     if (!userId) {
       throw new Error('Not authenticated');
     }
@@ -231,7 +260,7 @@ export const deleteFile = async (filePath: string) => {
     // Best-effort cloud cleanup: removing the remote copy is non-critical and
     // callers dispatch this without awaiting, so throwing here surfaces as an
     // unhandled promise rejection (Sentry READEST-5). Log and swallow instead.
-    console.warn('File deletion failed:', error);
+    if (isServerGenerationCurrent(generation)) console.warn('File deletion failed:', error);
   }
 };
 
@@ -318,6 +347,7 @@ export const listFiles = async (params?: ListFilesParams): Promise<ListFilesResp
 export const listAllFiles = async (
   params: Pick<ListFilesParams, 'bookHash' | 'search'>,
 ): Promise<FileRecord[]> => {
+  const generation = getServerGeneration();
   const files = new Map<string, FileRecord>();
   for (let page = 1, totalPages = 1; page <= totalPages; page++) {
     const result = await listFiles({
@@ -327,6 +357,7 @@ export const listAllFiles = async (
       sortBy: 'file_key',
       sortOrder: 'asc',
     });
+    assertCurrentServer(generation);
     // Each page also carries the rest of its books' files; keep each file once.
     for (const file of result.files ?? []) files.set(file.file_key, file);
     totalPages = result.totalPages ?? 0;
@@ -345,6 +376,7 @@ export const purgeFiles = async (
   filePathsOrKeys: string[],
   isFileKeys = false,
 ): Promise<PurgeFilesResult> => {
+  const generation = getServerGeneration();
   try {
     let fileKeys: string[];
 
@@ -358,6 +390,7 @@ export const purgeFiles = async (
       fileKeys = filePathsOrKeys.map((path) => `${userId}/${path}`);
     }
 
+    assertCurrentServer(generation);
     const response = await fetchWithAuth(getStorageApiEndpoint('purge'), {
       method: 'DELETE',
       headers: {

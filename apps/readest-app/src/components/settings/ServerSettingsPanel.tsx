@@ -1,17 +1,20 @@
 'use client';
 
 import clsx from 'clsx';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { MdCheckCircle, MdRefresh, MdSave, MdSettingsEthernet } from 'react-icons/md';
 import { useTranslation } from '@/hooks/useTranslation';
 import {
   clearCustomServerConfig,
   createManualCustomServerConfig,
   CustomServerConfigError,
+  getServerGeneration,
+  isServerGenerationCurrent,
   loadCustomServerConfig,
   normalizeServerBaseUrl,
   resolveCustomServerConfig,
   saveCustomServerConfig,
+  subscribeServerSwitch,
 } from '@/services/customServerConfig';
 import type { CustomServerConfig } from '@/services/customServerConfig';
 import { isTauriAppPlatform } from '@/services/environment';
@@ -84,18 +87,25 @@ const ServerSettingsPanel: React.FC<ServerSettingsPanelProps> = ({ compact = fal
   const [compatibilityExpanded, setCompatibilityExpanded] = useState(false);
   const [savedConfig, setSavedConfig] = useState<CustomServerConfig | null>(null);
   const [testState, setTestState] = useState<TestState>({ status: 'idle' });
+  const formRevision = useRef(0);
   const [isTesting, setIsTesting] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
 
   useEffect(() => {
     if (!isTauriPlatform) return;
-    const config = loadCustomServerConfig();
-    setSavedConfig(config);
-    setServerUrl(config?.serverBaseUrl ?? '');
-    setApiBaseUrl(config?.apiBaseUrl ?? '');
-    setSupabaseUrl(config?.supabaseUrl ?? '');
-    setSupabaseAnonKey(config?.supabaseAnonKey ?? '');
+    const load = () => {
+      const config = loadCustomServerConfig();
+      setSavedConfig(config);
+      setServerUrl(config?.serverBaseUrl ?? '');
+      setApiBaseUrl(config?.apiBaseUrl ?? '');
+      setSupabaseUrl(config?.supabaseUrl ?? '');
+      setSupabaseAnonKey(config?.supabaseAnonKey ?? '');
+      setCompatibilityExpanded(false);
+      setTestState({ status: 'idle' });
+    };
+    load();
+    return subscribeServerSwitch(load);
   }, [isTauriPlatform]);
 
   const effectiveConfig = useMemo(() => {
@@ -105,7 +115,15 @@ const ServerSettingsPanel: React.FC<ServerSettingsPanelProps> = ({ compact = fal
 
   const allowInsecureHttp = process.env.NODE_ENV === 'development';
 
+  // An outstanding discovery/probe must not repopulate a form edited for another host.
+  const watchForm = () => {
+    const revision = ++formRevision.current;
+    const generation = getServerGeneration();
+    return () => revision === formRevision.current && isServerGenerationCurrent(generation);
+  };
+
   const handleTestConnection = async () => {
+    const current = watchForm();
     setIsTesting(true);
     try {
       const config = compatibilityExpanded
@@ -119,12 +137,14 @@ const ServerSettingsPanel: React.FC<ServerSettingsPanelProps> = ({ compact = fal
             { allowInsecureHttp },
           )
         : await resolveCustomServerConfig(serverUrl, { allowInsecureHttp });
+      if (!current()) return;
       setTestState({
         status: 'success',
         message: _('Connection successful'),
         config,
       });
     } catch (error) {
+      if (!current()) return;
       if (error instanceof CustomServerConfigError && error.code === 'manual-config-required') {
         try {
           const normalizedServerUrl = normalizeServerBaseUrl(serverUrl, { allowInsecureHttp });
@@ -146,6 +166,7 @@ const ServerSettingsPanel: React.FC<ServerSettingsPanelProps> = ({ compact = fal
   };
 
   const handleSave = async () => {
+    const current = watchForm();
     setIsSaving(true);
     try {
       let config: CustomServerConfig;
@@ -166,7 +187,8 @@ const ServerSettingsPanel: React.FC<ServerSettingsPanelProps> = ({ compact = fal
             ? testState.config
             : await resolveCustomServerConfig(serverUrl, { allowInsecureHttp });
       }
-      await saveCustomServerConfig(config, { resetSession: true });
+      if (!current()) return;
+      saveCustomServerConfig(config);
       setSavedConfig(config);
       setServerUrl(config.serverBaseUrl);
       setApiBaseUrl(config.apiBaseUrl);
@@ -179,16 +201,17 @@ const ServerSettingsPanel: React.FC<ServerSettingsPanelProps> = ({ compact = fal
         config,
       });
     } catch (error) {
-      setTestState({ status: 'error', message: getErrorMessage(error, _) });
+      if (current()) setTestState({ status: 'error', message: getErrorMessage(error, _) });
     } finally {
       setIsSaving(false);
     }
   };
 
-  const handleReset = async () => {
+  const handleReset = () => {
+    formRevision.current++;
     setIsResetting(true);
     try {
-      await clearCustomServerConfig({ resetSession: true });
+      clearCustomServerConfig();
       setSavedConfig(null);
       setServerUrl('');
       setApiBaseUrl('');
@@ -196,6 +219,8 @@ const ServerSettingsPanel: React.FC<ServerSettingsPanelProps> = ({ compact = fal
       setSupabaseAnonKey('');
       setCompatibilityExpanded(false);
       setTestState({ status: 'idle', message: _('Server settings reset. Please sign in again.') });
+    } catch (error) {
+      setTestState({ status: 'error', message: getErrorMessage(error, _) });
     } finally {
       setIsResetting(false);
     }
@@ -241,7 +266,11 @@ const ServerSettingsPanel: React.FC<ServerSettingsPanelProps> = ({ compact = fal
               value={serverUrl}
               placeholder='https://readest.example.com'
               onChange={(event) => {
+                formRevision.current++;
                 setServerUrl(event.target.value);
+                setApiBaseUrl('');
+                setSupabaseUrl('');
+                setSupabaseAnonKey('');
                 setTestState({ status: 'idle' });
               }}
             />
@@ -274,6 +303,7 @@ const ServerSettingsPanel: React.FC<ServerSettingsPanelProps> = ({ compact = fal
             className='btn btn-ghost btn-sm'
             aria-expanded={compatibilityExpanded}
             onClick={() => {
+              formRevision.current++;
               setCompatibilityExpanded((value) => !value);
               if (!apiBaseUrl) setApiBaseUrl(serverUrl);
               setTestState({ status: 'idle' });
@@ -295,6 +325,7 @@ const ServerSettingsPanel: React.FC<ServerSettingsPanelProps> = ({ compact = fal
                 value={apiBaseUrl}
                 placeholder='https://readest.example.com'
                 onChange={(event) => {
+                  formRevision.current++;
                   setApiBaseUrl(event.target.value);
                   setTestState({ status: 'idle' });
                 }}
@@ -307,7 +338,9 @@ const ServerSettingsPanel: React.FC<ServerSettingsPanelProps> = ({ compact = fal
                 value={supabaseUrl}
                 placeholder='https://supabase.example.com'
                 onChange={(event) => {
+                  formRevision.current++;
                   setSupabaseUrl(event.target.value);
+                  setSupabaseAnonKey('');
                   setTestState({ status: 'idle' });
                 }}
               />
@@ -324,6 +357,7 @@ const ServerSettingsPanel: React.FC<ServerSettingsPanelProps> = ({ compact = fal
                 className='input settings-content input-bordered eink-bordered h-9 w-full rounded-md text-end sm:max-w-[60%]'
                 value={supabaseAnonKey}
                 onChange={(event) => {
+                  formRevision.current++;
                   setSupabaseAnonKey(event.target.value);
                   setTestState({ status: 'idle' });
                 }}

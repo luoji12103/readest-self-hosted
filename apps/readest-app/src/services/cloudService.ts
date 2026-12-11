@@ -22,22 +22,37 @@ import { CLOUD_BOOKS_SUBDIR, CLOUD_REPLICAS_SUBDIR } from './constants';
 import { isBookFileContentSource, resolveBookContentSource } from './bookContent';
 import { getAbsOfflineDir } from '@/utils/audiobook';
 import { isBookDataFileKey } from '@/utils/bookDataKey';
+import {
+  getServerGeneration,
+  isServerGenerationCurrent,
+  type ServerGeneration,
+} from './runtimeConfig';
+
+const assertCurrentServer = (generation: ServerGeneration) => {
+  if (!isServerGenerationCurrent(generation))
+    throw new DOMException('Server changed', 'AbortError');
+};
 
 // A book's synced data (downloaded TTS packs) sits under its cloud folder by
 // content name, so it is found by listing, not by name. Best-effort.
-const purgeCloudBookData = async (bookHash: string): Promise<void> => {
+const purgeCloudBookData = async (
+  bookHash: string,
+  generation: ServerGeneration,
+): Promise<void> => {
   try {
     const files = await listAllFiles({ bookHash, search: `/${bookHash}/` });
     const keys = files.map((f) => f.file_key).filter(isBookDataFileKey);
     // The purge route takes at most 100 keys a request.
     let failed = 0;
     for (let i = 0; i < keys.length; i += 100) {
+      if (!isServerGenerationCurrent(generation)) return;
       const result = await purgeFiles(keys.slice(i, i + 100), true);
       failed += result?.failedCount ?? 0;
     }
     if (failed) console.warn(`Failed to delete ${failed} synced book data file(s)`);
   } catch (error) {
-    console.warn('Failed to delete synced book data:', error);
+    if (isServerGenerationCurrent(generation))
+      console.warn('Failed to delete synced book data:', error);
   }
 };
 
@@ -46,6 +61,7 @@ export async function deleteBook(
   book: Book,
   deleteAction: DeleteAction,
 ): Promise<void> {
+  const generation = getServerGeneration();
   if (deleteAction === 'local' || deleteAction === 'both' || deleteAction === 'purge') {
     const source = await resolveBookContentSource(fs, book);
     // Only remove files Readest itself created. A 'managed' source lives under
@@ -106,16 +122,19 @@ export async function deleteBook(
     }
   }
   if ((deleteAction === 'cloud' || deleteAction === 'both') && book.uploadedAt) {
+    assertCurrentServer(generation);
     const fps = [getRemoteBookFilename(book), getCoverFilename(book)];
-    for (const fp of fps) {
-      const cfp = `${CLOUD_BOOKS_SUBDIR}/${fp}`;
-      try {
-        deleteCloudFile(cfp);
-      } catch (error) {
-        console.log('Failed to delete uploaded file:', error);
-      }
-    }
-    void purgeCloudBookData(book.hash);
+    void Promise.all(
+      fps.map(async (fp) => {
+        try {
+          await deleteCloudFile(`${CLOUD_BOOKS_SUBDIR}/${fp}`);
+        } catch (error) {
+          if (isServerGenerationCurrent(generation))
+            console.log('Failed to delete uploaded file:', error);
+        }
+      }),
+    );
+    void purgeCloudBookData(book.hash, generation);
     book.uploadedAt = null;
   }
 }
@@ -130,16 +149,18 @@ export async function uploadFileToCloud(
   hash: string,
   temp: boolean = false,
   media?: string,
+  generation = getServerGeneration(),
 ): Promise<string | undefined> {
+  assertCurrentServer(generation);
   console.log('Uploading file:', lfp, 'to', cfp);
   const file = await fs.openFile(lfp, base, cfp);
-  const localFullpath = await resolveFilePath(lfp, base);
-  const downloadUrl = await uploadFile(file, localFullpath, handleProgress, hash, temp, media);
-  const f = file as ClosableFile;
-  if (f && f.close) {
-    await f.close();
+  try {
+    const localFullpath = await resolveFilePath(lfp, base);
+    assertCurrentServer(generation);
+    return await uploadFile(file, localFullpath, handleProgress, hash, temp, media);
+  } finally {
+    await (file as ClosableFile).close?.();
   }
-  return downloadUrl;
 }
 
 // Upload a single replica binary to the cloud under
@@ -157,14 +178,16 @@ export async function uploadReplicaFileToCloud(
     onProgress: ProgressHandler;
   },
 ): Promise<void> {
+  const generation = getServerGeneration();
   const cfp = `${CLOUD_REPLICAS_SUBDIR}/${opts.kind}/${opts.replicaId}/${opts.filename}`;
   console.log('Uploading replica file:', opts.lfp, 'to', cfp);
   const file = await fs.openFile(opts.lfp, opts.base, opts.filename);
-  const localFullpath = await resolveFilePath(opts.lfp, opts.base);
-  await uploadReplicaFile(file, localFullpath, cfp, opts.kind, opts.replicaId, opts.onProgress);
-  const f = file as ClosableFile;
-  if (f && f.close) {
-    await f.close();
+  try {
+    const localFullpath = await resolveFilePath(opts.lfp, opts.base);
+    assertCurrentServer(generation);
+    await uploadReplicaFile(file, localFullpath, cfp, opts.kind, opts.replicaId, opts.onProgress);
+  } finally {
+    await (file as ClosableFile).close?.();
   }
 }
 
@@ -197,7 +220,9 @@ export async function deleteReplicaBundleFromCloud(
   replicaId: string,
   filenames: string[],
 ): Promise<void> {
+  const generation = getServerGeneration();
   for (const filename of filenames) {
+    assertCurrentServer(generation);
     const cfp = replicaCloudKey(kind, replicaId, filename);
     try {
       await deleteCloudFile(cfp);
@@ -213,6 +238,7 @@ export async function uploadBook(
   book: Book,
   onProgress?: ProgressHandler,
 ): Promise<void> {
+  const generation = getServerGeneration();
   const completedFiles = { count: 0 };
   const coverExist = await fs.exists(getCoverFilename(book), 'Books');
 
@@ -237,7 +263,18 @@ export async function uploadBook(
   if (coverExist) {
     const lfp = getCoverFilename(book);
     const cfp = `${CLOUD_BOOKS_SUBDIR}/${getCoverFilename(book)}`;
-    await uploadFileToCloud(fs, resolveFilePath, lfp, cfp, 'Books', handleProgress, book.hash);
+    await uploadFileToCloud(
+      fs,
+      resolveFilePath,
+      lfp,
+      cfp,
+      'Books',
+      handleProgress,
+      book.hash,
+      false,
+      undefined,
+      generation,
+    );
     completedFiles.count++;
   }
 
@@ -250,9 +287,13 @@ export async function uploadBook(
     bookSource.base,
     handleProgress,
     book.hash,
+    false,
+    undefined,
+    generation,
   );
   completedFiles.count++;
 
+  assertCurrentServer(generation);
   book.deletedAt = null;
   book.fileSyncDeletionRequestedAt = null;
   book.updatedAt = Date.now();
@@ -272,12 +313,24 @@ export async function uploadBookCover(
   book: Book,
   onProgress?: ProgressHandler,
 ): Promise<void> {
+  const generation = getServerGeneration();
   if (!(await fs.exists(getCoverFilename(book), 'Books'))) return;
   const completedFiles = { count: 0 };
   const handleProgress = createProgressHandler(1, completedFiles, onProgress);
   const lfp = getCoverFilename(book);
   const cfp = `${CLOUD_BOOKS_SUBDIR}/${getCoverFilename(book)}`;
-  await uploadFileToCloud(fs, resolveFilePath, lfp, cfp, 'Books', handleProgress, book.hash);
+  await uploadFileToCloud(
+    fs,
+    resolveFilePath,
+    lfp,
+    cfp,
+    'Books',
+    handleProgress,
+    book.hash,
+    false,
+    undefined,
+    generation,
+  );
 }
 
 export async function downloadCloudFile(
@@ -298,6 +351,7 @@ export async function downloadBookCovers(
   localBooksDir: string,
   books: Book[],
 ): Promise<void> {
+  const generation = getServerGeneration();
   const booksLfps = new Map(
     books.map((book) => {
       const lfp = getCoverFilename(book);
@@ -309,6 +363,7 @@ export async function downloadBookCovers(
     cfp: `${CLOUD_BOOKS_SUBDIR}/${getCoverFilename(book)}`,
   }));
   const downloadUrls = await batchGetDownloadUrls(filePaths);
+  assertCurrentServer(generation);
   await Promise.all(
     books.map(async (book) => {
       if (!(await fs.exists(getDir(book), 'Books'))) {
@@ -321,12 +376,14 @@ export async function downloadBookCovers(
       try {
         const dst = `${localBooksDir}/${file.lfp}`;
         if (!file.downloadUrl) return;
-        await downloadFile({ appService, dst, cfp: file.cfp, url: file.downloadUrl });
+        await downloadFile({ appService, dst, cfp: file.cfp, url: file.downloadUrl, generation });
+        assertCurrentServer(generation);
         const book = booksLfps.get(file.lfp);
         if (book && !book.coverDownloadedAt) {
           book.coverDownloadedAt = Date.now();
         }
       } catch (error) {
+        if (!isServerGenerationCurrent(generation)) return;
         console.log(`Failed to download cover file for book: '${file.lfp}'`, error);
         // The sync still adopts the new cover hash, so mark the cover as not
         // downloaded or it is never fetched again (#6816).
@@ -346,6 +403,7 @@ export async function downloadBook(
   redownload: boolean = false,
   onProgress?: ProgressHandler,
 ): Promise<void> {
+  const generation = getServerGeneration();
   let bookDownloaded = false;
   let bookCoverDownloaded = false;
   const completedFiles = { count: 0 };
@@ -368,6 +426,7 @@ export async function downloadBook(
 
   try {
     if (needDownCover) {
+      assertCurrentServer(generation);
       const lfp = getCoverFilename(book);
       const cfp = `${CLOUD_BOOKS_SUBDIR}/${lfp}`;
       await downloadCloudFile(appService, localBooksDir, lfp, cfp, handleProgress);
@@ -383,6 +442,7 @@ export async function downloadBook(
   }
 
   if (needDownBook) {
+    assertCurrentServer(generation);
     const lfp = getLocalBookFilename(book);
     const cfp = `${CLOUD_BOOKS_SUBDIR}/${getRemoteBookFilename(book)}`;
     await downloadCloudFile(appService, localBooksDir, lfp, cfp, handleProgress);
@@ -391,6 +451,7 @@ export async function downloadBook(
     completedFiles.count++;
   }
   // some books may not have cover image, so we need to check if the book is downloaded
+  assertCurrentServer(generation);
   if (bookDownloaded || (!onlyCover && !needDownBook)) {
     book.downloadedAt = Date.now();
   }

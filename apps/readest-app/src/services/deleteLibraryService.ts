@@ -1,5 +1,6 @@
 import { AppService } from '@/types/system';
 import { deleteCloudLibrary } from '@/libs/user';
+import { getServerGeneration, isServerGenerationCurrent } from '@/services/runtimeConfig';
 
 /**
  * Wipe the user's whole library: the cloud `books` rows first, then every book
@@ -15,10 +16,14 @@ import { deleteCloudLibrary } from '@/libs/user';
  * deleted and clearing the library on every other signed-in device.
  */
 export const deleteAllBooks = async (appService: AppService): Promise<void> => {
+  const generation = getServerGeneration();
+  if (!isServerGenerationCurrent(generation)) return;
   await deleteCloudLibrary();
 
+  if (!isServerGenerationCurrent(generation)) return;
   const books = await appService.loadLibraryBooks();
   for (const book of books) {
+    if (!isServerGenerationCurrent(generation)) return;
     try {
       // 'purge' erases the whole Books/<hash>/ dir — the book file, cover,
       // config.json (progress, bookmarks, annotations), nav.json and the TTS
@@ -32,5 +37,7 @@ export const deleteAllBooks = async (appService: AppService): Promise<void> => {
     }
   }
 
-  await appService.saveLibraryBooks([], { replace: true });
+  if (isServerGenerationCurrent(generation)) {
+    await appService.saveLibraryBooks([], { replace: true });
+  }
 };

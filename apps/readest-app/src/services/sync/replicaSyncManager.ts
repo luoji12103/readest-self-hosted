@@ -3,6 +3,11 @@ import { HlcGenerator, hlcCompare, hlcMax, mergeFields } from '@/libs/crdt';
 import { isSyncError } from '@/libs/errors';
 import type { Hlc, ReplicaRow } from '@/types/replica';
 import type { ReplicaSyncClient } from '@/libs/replicaSyncClient';
+import {
+  getServerGeneration,
+  isServerGenerationCurrent,
+  type ServerGeneration,
+} from '@/services/runtimeConfig';
 
 /** "This backend's kind allowlist predates the client" — never a row/data problem. */
 const isUnknownKindError = (err: unknown): boolean =>
@@ -129,6 +134,7 @@ export class ReplicaSyncManager {
   }
 
   markDirty(row: ReplicaRow): void {
+    if (!isServerGenerationCurrent(getServerGeneration())) return;
     const key = dirtyKeyOf(row);
     const existing = this.dirty.get(key);
     this.dirty.set(key, existing ? mergeDirtyRows(existing, row) : row);
@@ -144,6 +150,8 @@ export class ReplicaSyncManager {
   }
 
   async flush(): Promise<void> {
+    const generation = getServerGeneration();
+    if (!isServerGenerationCurrent(generation)) return;
     if (this.debounceTimer !== null) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -154,17 +162,22 @@ export class ReplicaSyncManager {
     );
     if (entries.length === 0) return;
     for (let offset = 0; offset < entries.length; offset += MAX_PUSH_BATCH) {
-      await this.flushBatch(entries.slice(offset, offset + MAX_PUSH_BATCH));
+      if (!isServerGenerationCurrent(generation)) return;
+      await this.flushBatch(entries.slice(offset, offset + MAX_PUSH_BATCH), generation);
     }
   }
 
-  private async flushBatch(entries: [string, ReplicaRow][]): Promise<void> {
+  private async flushBatch(
+    entries: [string, ReplicaRow][],
+    generation: ServerGeneration,
+  ): Promise<void> {
     const queued: ReplicaRow[] = [];
     const snapshot: ReplicaRow[] = [];
     const snapshotKeys: string[] = [];
     for (const [key, row] of entries) {
       if (this.unsupportedKinds.has(row.kind) || this.rejectedRows.has(row)) continue;
       const prepared = this.opts.prepareRow ? await this.opts.prepareRow(row) : row;
+      if (!isServerGenerationCurrent(generation)) return;
       if (!prepared) continue;
       queued.push(row);
       snapshot.push(prepared);
@@ -183,6 +196,7 @@ export class ReplicaSyncManager {
       await this.opts.client.push(snapshot);
       snapshot.forEach((_, i) => pushed.push(i));
     } catch (err) {
+      if (!isServerGenerationCurrent(generation)) return;
       if (!isIsolatableError(err)) throw err;
       // One bad row fails the ENTIRE push, and the queue is only cleared on
       // success — so without this fallback that row wedges every other kind's
@@ -196,11 +210,13 @@ export class ReplicaSyncManager {
         else indexesByKind.set(row.kind, [i]);
       });
       for (const [kind, indexes] of indexesByKind) {
+        if (!isServerGenerationCurrent(generation)) return;
         try {
           await this.opts.client.push(indexes.map((i) => snapshot[i]!));
           pushed.push(...indexes);
           continue;
         } catch (kindErr) {
+          if (!isServerGenerationCurrent(generation)) return;
           if (isUnknownKindError(kindErr)) {
             // Remembered and skipped from here on so it can never poison
             // another push. Its rows stay queued (harmless, bounded).
@@ -218,10 +234,12 @@ export class ReplicaSyncManager {
           }
         }
         for (const i of indexes) {
+          if (!isServerGenerationCurrent(generation)) return;
           try {
             await this.opts.client.push([snapshot[i]!]);
             pushed.push(i);
           } catch (rowErr) {
+            if (!isServerGenerationCurrent(generation)) return;
             if (isUnknownKindError(rowErr)) this.unsupportedKinds.add(kind);
             else if (isRowRejection(rowErr)) reject(rowErr, queued[i]!);
             else deferred ??= rowErr;
@@ -229,6 +247,7 @@ export class ReplicaSyncManager {
         }
       }
     }
+    if (!isServerGenerationCurrent(generation)) return;
     for (const i of pushed) {
       this.opts.onAcknowledged?.(snapshot[i]!);
       // Only the exact object we snapshotted may be dropped: a concurrent
@@ -242,6 +261,8 @@ export class ReplicaSyncManager {
   }
 
   async pull(kind: string, opts?: { since?: Hlc | null }): Promise<ReplicaRow[]> {
+    const generation = getServerGeneration();
+    if (!isServerGenerationCurrent(generation)) return [];
     // The boot orchestrator passes `{ since: null }` to do a full pull
     // that ignores the persisted cursor — this lets us recover when a
     // previous boot advanced the cursor past rows that never made it
@@ -249,6 +270,7 @@ export class ReplicaSyncManager {
     // sync (visibility / online) keeps using the cursor.
     const since = opts && 'since' in opts ? (opts.since ?? null) : this.opts.cursorStore.get(kind);
     const rows = await this.opts.client.pull(kind, since);
+    if (!isServerGenerationCurrent(generation)) return [];
     this.observeAndAdvanceCursor(kind, rows);
     return rows;
   }
@@ -273,7 +295,9 @@ export class ReplicaSyncManager {
     kinds: string[],
     opts?: { since?: Hlc | null },
   ): Promise<Map<string, ReplicaRow[]>> {
+    const generation = getServerGeneration();
     const out = new Map<string, ReplicaRow[]>();
+    if (!isServerGenerationCurrent(generation)) return out;
     const wanted = kinds.filter((kind) => !this.unsupportedKinds.has(kind));
     if (wanted.length === 0) return out;
     const overrideSince = opts && 'since' in opts;
@@ -284,8 +308,10 @@ export class ReplicaSyncManager {
     let results: { kind: string; rows: ReplicaRow[] }[];
     try {
       results = await this.opts.client.pullBatch(cursors);
+      if (!isServerGenerationCurrent(generation)) return out;
       for (const kind of wanted) out.set(kind, []);
     } catch (err) {
+      if (!isServerGenerationCurrent(generation)) return out;
       if (!isUnknownKindError(err)) throw err;
       // One unknown kind 422s the whole batch. Re-issue the cursors one at a
       // time so the kinds this backend DOES know still sync, and remember
@@ -297,6 +323,7 @@ export class ReplicaSyncManager {
           rows: await this.opts.client.pull(cursor.kind, cursor.since),
         })),
       );
+      if (!isServerGenerationCurrent(generation)) return out;
       settled.forEach((result, i) => {
         const kind = cursors[i]!.kind;
         if (result.status === 'fulfilled') {
@@ -346,6 +373,13 @@ export class ReplicaSyncManager {
       window.removeEventListener('online', this.onlineHandler);
     }
     this.autoSyncInstalled = false;
+  }
+
+  resetServerState(): void {
+    if (this.debounceTimer !== null) clearTimeout(this.debounceTimer);
+    this.debounceTimer = null;
+    this.dirty.clear();
+    this.unsupportedKinds.clear();
   }
 
   pendingCount(): number {

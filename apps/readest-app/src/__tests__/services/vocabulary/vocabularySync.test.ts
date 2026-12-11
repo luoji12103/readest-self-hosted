@@ -58,6 +58,30 @@ afterEach(() => {
 });
 
 describe('pullVocabulary', () => {
+  it('discards a page from the previous server before applying words or advancing its cursor', async () => {
+    const { saveCustomServerConfig, clearCustomServerConfig } = await import(
+      '@/services/customServerConfig'
+    );
+    let finish!: (rows: VocabularyRow[]) => void;
+    const deps = makeDeps({
+      pull: () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    });
+    const pending = pullVocabulary(deps);
+    try {
+      const url = 'https://vocabulary-b.example.test';
+      await saveCustomServerConfig({ serverBaseUrl: url, apiBaseUrl: url, fetchedAt: 1 });
+      finish([row('old-server', '2026-11-03T00:00:01.000Z')]);
+      await pending;
+      expect(useVocabularyStore.getState().entries).toEqual({});
+      expect(deps.getCursor()).toBeNull();
+    } finally {
+      await clearCustomServerConfig();
+    }
+  });
+
   it('pages until a short page, applies rows and keeps the last row as the cursor', async () => {
     const pages = [
       [row('a', '2026-11-03T00:00:01.000Z'), row('b', '2026-11-03T00:00:02.000Z')],

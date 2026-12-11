@@ -66,6 +66,12 @@ import type { CustomTranslator, TranslationPrompt } from '@/types/translation';
 import type { CustomTTSService } from '@/types/customTTS';
 import type { Hlc, ReplicaRow } from '@/types/replica';
 import type { SystemSettings } from '@/types/settings';
+import {
+  getServerGeneration,
+  isServerGenerationCurrent,
+  subscribeBeforeServerSwitch,
+} from '@/services/runtimeConfig';
+import { useServerGeneration } from './useServerGeneration';
 
 export type ReplicaKind =
   | 'dictionary'
@@ -385,6 +391,8 @@ const runPullForKind = async (
   pullOpts?: { since?: Hlc | null },
   pullOverride?: () => Promise<ReplicaRow[]>,
 ): Promise<void> => {
+  const generation = getServerGeneration();
+  if (!isServerGenerationCurrent(generation)) return;
   const ctx = getReplicaSync();
   if (!ctx) return;
   switch (kind) {
@@ -394,7 +402,9 @@ const runPullForKind = async (
       // cursor, so apply them even if those gates change after the fetch.
       if (!pullOverride && (!isSyncCategoryEnabled('bookshelf') || !(await getAccessToken())))
         return;
+      if (!isServerGenerationCurrent(generation)) return;
       const rows = await (pullOverride ? pullOverride() : ctx.manager.pull('bookshelf', pullOpts));
+      if (!isServerGenerationCurrent(generation)) return;
       await applyRemoteBookshelfRows(envConfig, rows);
       return;
     }
@@ -518,6 +528,8 @@ const runPullForKind = async (
  * is already in flight, we skip the redundant call entirely.
  */
 const triggerIncrementalPullAll = (): void => {
+  const generation = getServerGeneration();
+  if (!isServerGenerationCurrent(generation)) return;
   if (!hasCurrentUser) return;
   if (!autoSyncContext) return;
   const ctx = getReplicaSync();
@@ -547,9 +559,10 @@ const triggerIncrementalPullAll = (): void => {
       try {
         rowsByKind = await ctx.manager.pullMany(kindsToPull);
       } catch (err) {
-        console.warn('replica batch pull failed', err);
+        if (isServerGenerationCurrent(generation)) console.warn('replica batch pull failed', err);
         return;
       }
+      if (!isServerGenerationCurrent(generation)) return;
       await Promise.allSettled(
         kindsToPull.map(async (kind) => {
           // Absent (as opposed to empty) means the backend answered nothing
@@ -566,7 +579,9 @@ const triggerIncrementalPullAll = (): void => {
         }),
       );
     } finally {
-      for (const kind of kindsToPull) pullInFlight.delete(kind);
+      if (isServerGenerationCurrent(generation)) {
+        for (const kind of kindsToPull) pullInFlight.delete(kind);
+      }
     }
   })();
 };
@@ -609,16 +624,18 @@ const onPeriodicTick = (): void => {
  */
 const ensureSettingsBootPulled = (service: AppService, envConfig: EnvConfigType): Promise<void> => {
   if (settingsBootPullPromise) return settingsBootPullPromise;
+  const generation = getServerGeneration();
   registeredKinds.add('settings');
   pulledKinds.add('settings');
   pullInFlight.add('settings');
   settingsBootPullPromise = runPullForKind('settings', service, envConfig, { since: null })
     .catch((err) => {
+      if (!isServerGenerationCurrent(generation)) return;
       console.warn('replica settings pull failed', err);
       pulledKinds.delete('settings');
     })
     .finally(() => {
-      pullInFlight.delete('settings');
+      if (isServerGenerationCurrent(generation)) pullInFlight.delete('settings');
     });
   return settingsBootPullPromise;
 };
@@ -670,6 +687,7 @@ export const useReplicaPull = ({
   kinds,
   delayMs = REPLICA_PULL_DEFAULT_DELAY_MS,
 }: UseReplicaPullOpts): void => {
+  const generation = useServerGeneration();
   const { envConfig, appService } = useEnv();
   const { user } = useAuth();
   // Stable cache key so the effect doesn't re-run when the caller
@@ -681,12 +699,12 @@ export const useReplicaPull = ({
   // change (Supabase TOKEN_REFRESHED reissues the user object on
   // foreground / refresh) doesn't tear down the boot-pull effect.
   useEffect(() => {
-    hasCurrentUser = !!user;
-  }, [user]);
+    hasCurrentUser = !!user && isServerGenerationCurrent(generation);
+  }, [user, generation]);
 
   useEffect(() => {
     if (!appService) return;
-    if (!user) return;
+    if (!user || !isServerGenerationCurrent(generation)) return;
 
     for (const kind of kinds) registeredKinds.add(kind);
 
@@ -694,6 +712,7 @@ export const useReplicaPull = ({
     let unsubscribe: (() => void) | null = null;
 
     const schedule = () => {
+      if (!isServerGenerationCurrent(generation)) return;
       installAutoSyncListeners(appService, envConfig);
       if (timer) return;
       // Settings is implicitly pulled first regardless of whether the
@@ -708,10 +727,12 @@ export const useReplicaPull = ({
       if (otherPending.length === 0 && !needsSettings) return;
       timer = setTimeout(() => {
         void (async () => {
+          if (!isServerGenerationCurrent(generation)) return;
           // Await the settings boot pull before dispatching the others.
           // Subsequent mounts share `settingsBootPullPromise` so the
           // pull only happens once per session.
           await ensureSettingsBootPulled(appService, envConfig);
+          if (!isServerGenerationCurrent(generation)) return;
           // Boot path skips disabled kinds: enabling a category later
           // re-fires `triggerIncrementalPullAll` from a focus event,
           // which will fetch the missed rows. This keeps boot bandwidth
@@ -746,6 +767,7 @@ export const useReplicaPull = ({
           try {
             rowsByKind = await ctx.manager.pullMany(eligible, { since: null });
           } catch (err) {
+            if (!isServerGenerationCurrent(generation)) return;
             console.warn('replica boot batch pull failed', err);
             for (const kind of eligible) {
               pulledKinds.delete(kind);
@@ -753,6 +775,7 @@ export const useReplicaPull = ({
             }
             return;
           }
+          if (!isServerGenerationCurrent(generation)) return;
           await Promise.allSettled(
             eligible.map(async (kind) => {
               try {
@@ -767,10 +790,11 @@ export const useReplicaPull = ({
                 }
                 await runPullForKind(kind, appService, envConfig, undefined, async () => rows);
               } catch (err) {
+                if (!isServerGenerationCurrent(generation)) return;
                 console.warn(`replica ${kind} boot apply failed`, err);
                 pulledKinds.delete(kind);
               } finally {
-                pullInFlight.delete(kind);
+                if (isServerGenerationCurrent(generation)) pullInFlight.delete(kind);
               }
             }),
           );
@@ -788,16 +812,20 @@ export const useReplicaPull = ({
       unsubscribe = subscribeReplicaSyncReady(schedule);
     }
 
-    return () => {
+    const stop = () => {
       if (timer) clearTimeout(timer);
-      if (unsubscribe) unsubscribe();
+      unsubscribe?.();
+    };
+    const unsubscribeSwitch = subscribeBeforeServerSwitch(stop);
+    return () => {
+      stop();
+      unsubscribeSwitch();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [kindsKey, appService, envConfig, delayMs, user]);
+  }, [kindsKey, appService, envConfig, delayMs, user, generation]);
 };
 
-/** Test seam — clear all module-level state and tear down listeners. */
-export const __resetReplicaPullForTests = (): void => {
+const resetReplicaPull = (): void => {
   pulledKinds.clear();
   pullInFlight.clear();
   registeredKinds.clear();
@@ -818,3 +846,7 @@ export const __resetReplicaPullForTests = (): void => {
   settingsBootPullPromise = null;
   hasCurrentUser = false;
 };
+
+subscribeBeforeServerSwitch(resetReplicaPull);
+
+export const __resetReplicaPullForTests = resetReplicaPull;

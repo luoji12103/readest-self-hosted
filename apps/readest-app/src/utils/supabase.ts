@@ -1,6 +1,12 @@
 import { createClient } from '@supabase/supabase-js';
 import type { SupabaseClient } from '@supabase/supabase-js';
+import {
+  getServerGeneration,
+  isServerGenerationCurrent,
+  subscribeServerSwitchCleanup,
+} from '@/services/customServerConfig';
 import { getRuntimeConfig } from '@/services/runtimeConfig';
+import { fetchForServer } from './serverFetch';
 
 const decodeRequiredBase64 = (value: string | undefined) => (value ? atob(value) : '');
 
@@ -49,32 +55,150 @@ const getSupabasePublicConfig = () => {
 
 let cachedPublicClient: SupabaseClient | null = null;
 let cachedPublicClientKey = '';
+let retirePublicClient: (() => void) | undefined;
+
+const getAuthStorageKey = (hostname: string, authStorageId: string | null) => {
+  const project = READEST_CLOUD_HOSTS.includes(hostname) ? 'readest' : hostname.split('.')[0];
+  return `sb-${project}${authStorageId ? `-${authStorageId}` : ''}-auth-token`;
+};
+
+const removeAuthStorage = (key: string) => {
+  for (const suffix of ['', '-code-verifier', '-user']) {
+    localStorage.removeItem(`${key}${suffix}`);
+  }
+};
+
+const createSwitchableClient = (supabaseUrl: string, supabaseAnonKey: string) => {
+  const generation = getServerGeneration();
+  const hostname = new URL(supabaseUrl).hostname;
+  const storageKey = getAuthStorageKey(hostname, generation.authStorageId);
+  const authUrl = new URL('auth/v1/logout', `${supabaseUrl.replace(/\/$/, '')}/`);
+  const transport: typeof fetch = READEST_CLOUD_HOSTS.includes(hostname)
+    ? proxyAuthFetch
+    : (input, init) => fetch(input, init);
+  let retiredSession: string | null = null;
+
+  const client = createClient(supabaseUrl, supabaseAnonKey, {
+    auth: {
+      storageKey,
+      detectSessionInUrl: false,
+      storage: {
+        getItem: (key) =>
+          isServerGenerationCurrent(generation)
+            ? localStorage.getItem(key)
+            : key === storageKey
+              ? retiredSession
+              : null,
+        setItem: (key, value) => {
+          if (isServerGenerationCurrent(generation)) localStorage.setItem(key, value);
+        },
+        removeItem: (key) => {
+          if (isServerGenerationCurrent(generation)) localStorage.removeItem(key);
+          else if (key === storageKey) retiredSession = null;
+        },
+      },
+    },
+    global: {
+      fetch: async (input, init) => {
+        if (isServerGenerationCurrent(generation)) {
+          return fetchForServer(
+            generation.signal,
+            input,
+            { ...init, redirect: 'error' },
+            transport,
+          );
+        }
+        const url = new URL(input instanceof Request ? input.url : input);
+        // Scope 'local' still makes a network request in supabase-js. Permit only
+        // that captured client's logout endpoint while the retired session exists.
+        if (
+          retiredSession &&
+          url.origin === authUrl.origin &&
+          url.pathname === authUrl.pathname &&
+          url.searchParams.get('scope') === 'local'
+        ) {
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), 8_000);
+          try {
+            return await fetchForServer(
+              controller.signal,
+              input,
+              { ...init, redirect: 'error' },
+              transport,
+            );
+          } finally {
+            clearTimeout(timeout);
+          }
+        }
+        throw new DOMException('Server changed', 'AbortError');
+      },
+    },
+  });
+
+  retirePublicClient = () => {
+    void client.auth.stopAutoRefresh();
+    void client.removeAllChannels();
+    void client.realtime.disconnect();
+
+    retiredSession = localStorage.getItem(storageKey);
+    removeAuthStorage(storageKey);
+    void client.auth
+      .signOut({ scope: 'local' })
+      .then(({ error }) => {
+        if (error) console.warn('Could not sign out from the previous server:', error);
+      })
+      .catch((error: unknown) => {
+        console.warn('Could not sign out from the previous server:', error);
+      })
+      .finally(() => {
+        retiredSession = null;
+        // Initialization may have installed a visibility listener after the first stop.
+        void client.auth.stopAutoRefresh();
+      });
+  };
+  return client;
+};
+
+subscribeServerSwitchCleanup(() => {
+  const retire = retirePublicClient;
+  retirePublicClient = undefined;
+  cachedPublicClient = null;
+  cachedPublicClientKey = '';
+  if (retire) {
+    retire();
+  } else {
+    const { supabaseUrl } = getSupabasePublicConfig();
+    if (supabaseUrl) {
+      const hostname = new URL(supabaseUrl).hostname;
+      removeAuthStorage(getAuthStorageKey(hostname, getServerGeneration().authStorageId));
+    }
+  }
+});
 
 export const getSupabaseClient = () => {
   const { supabaseUrl, supabaseAnonKey } = getSupabasePublicConfig();
   const cacheKey = `${supabaseUrl}\n${supabaseAnonKey}`;
   if (!cachedPublicClient || cachedPublicClientKey !== cacheKey) {
-    cachedPublicClient = createClient(
-      supabaseUrl,
-      supabaseAnonKey,
-      READEST_CLOUD_HOSTS.includes(new URL(supabaseUrl).hostname)
-        ? { auth: { storageKey: 'sb-readest-auth-token' }, global: { fetch: proxyAuthFetch } }
-        : undefined,
-    );
+    cachedPublicClient =
+      typeof window !== 'undefined' && process.env['NEXT_PUBLIC_APP_PLATFORM'] === 'tauri'
+        ? createSwitchableClient(supabaseUrl, supabaseAnonKey)
+        : createClient(
+            supabaseUrl,
+            supabaseAnonKey,
+            READEST_CLOUD_HOSTS.includes(new URL(supabaseUrl).hostname)
+              ? { auth: { storageKey: 'sb-readest-auth-token' }, global: { fetch: proxyAuthFetch } }
+              : undefined,
+          );
     cachedPublicClientKey = cacheKey;
   }
   return cachedPublicClient;
 };
 
-export const resetSupabaseClientCache = () => {
-  cachedPublicClient = null;
-  cachedPublicClientKey = '';
-};
-
 export const supabase = new Proxy({} as SupabaseClient, {
   get(_target, property, receiver) {
-    const value = Reflect.get(getSupabaseClient(), property, receiver);
-    return typeof value === 'function' ? value.bind(getSupabaseClient()) : value;
+    const client = getSupabaseClient();
+    const value = Reflect.get(client, property, receiver);
+    return typeof value === 'function' ? value.bind(client) : value;
   },
 });
 

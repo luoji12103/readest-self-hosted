@@ -19,6 +19,8 @@ import { eventDispatcher } from '@/utils/event';
 import { DEFAULT_BOOK_SEARCH_CONFIG, SYNC_PROGRESS_INTERVAL_SEC } from '@/services/constants';
 import { getCFIFromXPointer, getXPointerFromCFI } from '@/utils/xcfi';
 import { isMalformedLocationCfi } from '@/utils/cfi';
+import { isServerGenerationCurrent, subscribeBeforeServerSwitch } from '@/services/runtimeConfig';
+import { useServerGeneration } from '@/hooks/useServerGeneration';
 import { useWindowActiveChanged } from './useWindowActiveChanged';
 
 // Backoff schedule for the first-pull retry on book open. After these
@@ -43,6 +45,7 @@ const getConfigFraction = (config: BookConfig): number | undefined => {
 const SIBLING_FORWARD_EPSILON = 0.002;
 
 export const useProgressSync = (bookKey: string) => {
+  const generation = useServerGeneration();
   const _ = useTranslation();
   // Per-field selectors avoid subscribing this hook's host (FoliateViewer)
   // to the WHOLE bookDataStore — saveConfig writes booksData on every
@@ -96,6 +99,7 @@ export const useProgressSync = (bookKey: string) => {
     );
     delete compressedConfig.booknotes;
     delete compressedConfig.audiobook;
+    delete compressedConfig.cloudSyncServerId;
     // The /api/sync POST handler piggybacks books.progress + books.updated_at
     // off this configs push (saves the separate syncBooks round-trip that
     // used to keep the library record fresh while a reader stayed open —
@@ -130,6 +134,7 @@ export const useProgressSync = (bookKey: string) => {
   // user's auto-push isn't blocked by a server outage. Re-entry while a
   // pull is in flight or a retry timer is pending is a no-op.
   const pullWithRetry = useCallback(async () => {
+    if (!isServerGenerationCurrent(generation)) return;
     if (configPulled.current) return;
     if (pullInFlight.current) return;
     if (pullRetryTimer.current !== null) return;
@@ -138,8 +143,9 @@ export const useProgressSync = (bookKey: string) => {
     try {
       await pullConfig(bookKey);
     } finally {
-      pullInFlight.current = false;
+      if (isServerGenerationCurrent(generation)) pullInFlight.current = false;
     }
+    if (!isServerGenerationCurrent(generation)) return;
     if (runPendingResumePull()) return;
     if (configPulled.current) return;
     if (pullAttempt.current >= PULL_RETRY_DELAYS_MS.length) {
@@ -157,9 +163,10 @@ export const useProgressSync = (bookKey: string) => {
       if (!configPulled.current) pullWithRetry();
     }, delay);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bookKey]);
+  }, [bookKey, generation, user?.id]);
 
   const syncConfig = async () => {
+    if (!isServerGenerationCurrent(generation)) return;
     if (!configPulled.current) {
       pullWithRetry();
     } else {
@@ -187,9 +194,11 @@ export const useProgressSync = (bookKey: string) => {
               getBookData(bookKey)?.bookDoc ?? undefined,
               book.format,
             );
+            if (!isServerGenerationCurrent(generation)) return;
             config.xpointer = xpointerResult.xpointer;
           }
         } catch (error) {
+          if (!isServerGenerationCurrent(generation)) return;
           // Don't send the previous push's XPointer beside the new location:
           // the next pull would jump to it. Readers and the koplugin skip ''.
           if (config.location) config.xpointer = '';
@@ -205,7 +214,24 @@ export const useProgressSync = (bookKey: string) => {
     debounce(() => {
       pendingPush.current = syncConfig();
     }, SYNC_PROGRESS_INTERVAL_SEC * 1000),
-    [],
+    [generation, user?.id],
+  );
+
+  useEffect(
+    () =>
+      subscribeBeforeServerSwitch(() => {
+        handleAutoSync.cancel();
+        clearPendingPullRetry();
+        configPulled.current = false;
+        hasPulledConfigOnce.current = false;
+        initialPullConfig.current = null;
+        pullAttempt.current = 0;
+        pullInFlight.current = false;
+        pendingResumePull.current = false;
+        pendingPush.current = Promise.resolve();
+        pendingFlush.current = null;
+      }),
+    [handleAutoSync],
   );
 
   // Save the position before pushing it. The auto-save stamps updatedAt ~1.5s
@@ -231,6 +257,7 @@ export const useProgressSync = (bookKey: string) => {
   };
 
   const handleSyncBookProgress = async (event: CustomEvent) => {
+    if (!isServerGenerationCurrent(generation)) return;
     const { bookKey: syncBookKey } = event.detail;
     if (syncBookKey === bookKey) {
       // Flush any pending debounced push first so the latest local progress
@@ -240,6 +267,7 @@ export const useProgressSync = (bookKey: string) => {
       // other devices on the previous cloud-synced position. Must run while the
       // gate below is still open so syncConfig takes the push branch.
       await flushPush();
+      if (!isServerGenerationCurrent(generation)) return;
       // Manual pull-to-refresh: tear down any prior retry chain so the new
       // attempt starts fresh, rather than being short-circuited by the
       // "retry already pending" guard in pullWithRetry.
@@ -259,6 +287,7 @@ export const useProgressSync = (bookKey: string) => {
     // The book stays mounted while Android is backgrounded. Pull again on
     // resume before a suspended auto-push can send the old local position.
     const resume = () => {
+      if (!isServerGenerationCurrent(generation)) return;
       handleAutoSync.cancel();
       pendingResumePull.current = pullInFlight.current;
       configPulled.current = false;
@@ -279,14 +308,14 @@ export const useProgressSync = (bookKey: string) => {
       eventDispatcher.off('sync-book-progress', handleSyncBookProgress);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bookKey]);
+  }, [bookKey, generation, user?.id]);
 
   // Push: auto-push progress when progress changes with a debounce
   useEffect(() => {
     if (!progress?.location || !user) return;
     handleAutoSync();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [progress?.location]);
+  }, [progress?.location, generation, user?.id]);
 
   // Writing-direction detection can stamp updatedAt before the first relocate.
   useEffect(() => {
@@ -300,7 +329,7 @@ export const useProgressSync = (bookKey: string) => {
   // Pull: pull progress once when the book is opened, with retry on failure
   useEffect(() => {
     const config = getConfig(bookKey);
-    if (!progress) return;
+    if (!progress || !user) return;
     if (!hasPulledConfigOnce.current && initialPullConfig.current) {
       initialPullConfig.current.location = config?.location;
     }
@@ -313,7 +342,7 @@ export const useProgressSync = (bookKey: string) => {
     hasPulledConfigOnce.current = true;
     pullWithRetry();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [progress]);
+  }, [progress, generation, user?.id]);
 
   // Clean up any pending retry timer on unmount so it doesn't fire after the
   // reader has been torn down.
@@ -325,6 +354,7 @@ export const useProgressSync = (bookKey: string) => {
   }, []);
 
   const applyRemoteProgress = async (syncedConfigs: BookConfig[]) => {
+    if (!isServerGenerationCurrent(generation)) return;
     const config = getConfig(bookKey);
     const book = getBookData(bookKey)?.book;
     const initialConfig = initialPullConfig.current;
@@ -443,6 +473,7 @@ export const useProgressSync = (bookKey: string) => {
             xpointerUnresolved = true;
           }
         }
+        if (!isServerGenerationCurrent(generation)) return;
         // Reading progress applies below. Proofread (find/replace) rules merge
         // separately just after; other config fields remain device-local.
         // TODO: general config sync via a more robust profile-based solution.
@@ -516,7 +547,9 @@ export const useProgressSync = (bookKey: string) => {
             bookKey,
             { ...config, viewSettings: updatedViewSettings, updatedAt: Date.now() },
             settings,
+            generation,
           );
+          if (!isServerGenerationCurrent(generation)) return;
           // Refresh a live view so merged rules take effect immediately; a
           // not-yet-rendered view picks them up from viewSettings on first
           // render. Skip while previewing a deep-link target. Only a rule
@@ -533,7 +566,7 @@ export const useProgressSync = (bookKey: string) => {
 
   // Pull: proccess the pulled progress
   useEffect(() => {
-    if (!configPulled.current && syncedConfigs) {
+    if (isServerGenerationCurrent(generation) && !configPulled.current && syncedConfigs) {
       configPulled.current = true;
       // Pull succeeded — cancel any in-flight retry chain and reset the
       // attempt counter so a future sync-book-progress event starts clean.
@@ -545,5 +578,5 @@ export const useProgressSync = (bookKey: string) => {
       runPendingResumePull();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [syncedConfigs]);
+  }, [syncedConfigs, generation]);
 };

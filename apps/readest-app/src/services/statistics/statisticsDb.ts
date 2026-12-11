@@ -14,7 +14,13 @@ interface BookRow extends DatabaseRow {
   pages: number;
 }
 
-type CursorKey = 'push' | 'pull' | 'bookorbit-push' | `grimmory-push:${string}`;
+type CursorKey =
+  | 'push'
+  | 'pull'
+  | `readest:${string}:push`
+  | `readest:${string}:pull`
+  | 'bookorbit-push'
+  | `grimmory-push:${string}`;
 
 // Readest caps one page visit at this, so a longer event spans several pages
 // (a CrossPoint session recorded in whole percents) and says nothing about pace.
@@ -272,7 +278,11 @@ export class StatisticsDb {
     return { events, books: [...bookMap.values()] };
   }
 
-  async applyRemoteEvents(books: StatBook[], events: PageStatEvent[]): Promise<void> {
+  async applyRemoteEvents(
+    books: StatBook[],
+    events: PageStatEvent[],
+    isCurrent: () => boolean = () => true,
+  ): Promise<void> {
     if (books.length === 0 && events.length === 0) return;
     // Serialize against other pulls: the statistics connection is shared across
     // ReadingStatsTracker instances (split view), and a second concurrent pull
@@ -284,6 +294,7 @@ export class StatisticsDb {
     this.applyRemoteLock = new Promise<void>((resolve) => (release = resolve));
     await prev;
     try {
+      if (!isCurrent()) return;
       // One transaction for the whole pulled batch: a single commit instead of
       // O(rows) fsyncs, and the apply is atomic (a failed pull leaves no partial
       // state). Critical when a fresh device backfills tens of thousands of rows.
@@ -303,7 +314,7 @@ export class StatisticsDb {
           touched.add(id);
         }
         for (const id of touched) await this.recomputeBookTotals(id);
-        await this.db.execute('COMMIT');
+        await this.db.execute(isCurrent() ? 'COMMIT' : 'ROLLBACK');
       } catch (err) {
         await this.db.execute('ROLLBACK');
         throw err;

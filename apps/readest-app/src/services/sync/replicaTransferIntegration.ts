@@ -6,6 +6,7 @@ import type { AppService } from '@/types/system';
 import type { ClosableFile } from '@/utils/file';
 import type { ReplicaTransferFile } from '@/store/transferStore';
 import { sha256File } from '@/services/dictionaries/plugins/integrity';
+import { getServerGeneration, isServerGenerationCurrent } from '@/services/runtimeConfig';
 
 interface ReplicaTransferCompleteDetail {
   kind: string;
@@ -41,6 +42,8 @@ let appServiceRef: AppService | null = null;
 let listener: ((event: CustomEvent) => Promise<void>) | null = null;
 
 const handleReplicaUpload = async (detail: ReplicaTransferCompleteDetail): Promise<void> => {
+  const generation = getServerGeneration();
+  if (!isServerGenerationCurrent(generation)) return;
   if (!detail.files || detail.files.length === 0) return;
   if (!appServiceRef) return;
   const adapter = getReplicaAdapter(detail.kind);
@@ -65,6 +68,7 @@ const handleReplicaUpload = async (detail: ReplicaTransferCompleteDetail): Promi
         };
       }),
     );
+    if (!isServerGenerationCurrent(generation)) return;
     await publishReplicaManifest(
       detail.kind,
       detail.replicaId,
@@ -72,6 +76,7 @@ const handleReplicaUpload = async (detail: ReplicaTransferCompleteDetail): Promi
       detail.reincarnation,
     );
   } catch (err) {
+    if (!isServerGenerationCurrent(generation)) return;
     console.warn('replica-transfer-complete upload handler failed', err);
   }
 };

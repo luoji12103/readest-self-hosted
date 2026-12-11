@@ -47,6 +47,11 @@ import {
 } from '@/services/sync/adapters/settings';
 import { cryptoSession } from '@/libs/crypto/session';
 import { ensurePassphraseUnlocked } from '@/services/sync/passphraseGate';
+import {
+  getServerGeneration,
+  isServerGenerationCurrent,
+  subscribeBeforeServerSwitch,
+} from '@/services/runtimeConfig';
 import { isCredentialsSyncEnabled, isSyncCategoryEnabled } from '@/services/sync/syncCategories';
 import { useCustomDictionaryStore } from '@/store/customDictionaryStore';
 
@@ -102,6 +107,7 @@ const PATHS_REQUIRING_EXPLICIT_PUBLISH: ReadonlySet<string> = new Set([
   'dictionarySettings.providerOrder',
 ]);
 const explicitPublishPending = new Set<string>();
+subscribeBeforeServerSwitch(() => explicitPublishPending.clear());
 
 /**
  * Mark `dictionarySettings.providerOrder` as eligible for the next
@@ -167,11 +173,16 @@ const safeLocalStorage = (): Storage | null => {
   }
 };
 
+const serverScopedKey = (key: string) => {
+  const { authStorageId } = getServerGeneration();
+  return authStorageId ? `${key}:${authStorageId}` : key;
+};
+
 const getStoredEncryptedHash = (path: string): string | null => {
   const ls = safeLocalStorage();
   if (!ls) return null;
   try {
-    return ls.getItem(HASH_KEY_PREFIX + path);
+    return ls.getItem(serverScopedKey(HASH_KEY_PREFIX + path));
   } catch {
     return null;
   }
@@ -181,7 +192,7 @@ const setStoredEncryptedHash = (path: string, hash: string): void => {
   const ls = safeLocalStorage();
   if (!ls) return;
   try {
-    ls.setItem(HASH_KEY_PREFIX + path, hash);
+    ls.setItem(serverScopedKey(HASH_KEY_PREFIX + path), hash);
   } catch {
     /* ignore quota / private mode */
   }
@@ -203,7 +214,7 @@ export const clearStoredEncryptedHashes = (paths: readonly string[]): void => {
   if (!ls) return;
   for (const path of paths) {
     try {
-      ls.removeItem(HASH_KEY_PREFIX + path);
+      ls.removeItem(serverScopedKey(HASH_KEY_PREFIX + path));
     } catch {
       /* ignore */
     }
@@ -214,7 +225,7 @@ export const getStoredLastSeenCipher = (): Record<string, string> => {
   const ls = safeLocalStorage();
   if (!ls) return {};
   try {
-    const raw = ls.getItem(CIPHER_KEY);
+    const raw = ls.getItem(serverScopedKey(CIPHER_KEY));
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? (parsed as Record<string, string>) : {};
@@ -227,13 +238,15 @@ const setStoredLastSeenCipher = (val: Record<string, string>): void => {
   const ls = safeLocalStorage();
   if (!ls) return;
   try {
-    ls.setItem(CIPHER_KEY, JSON.stringify(val));
+    ls.setItem(serverScopedKey(CIPHER_KEY), JSON.stringify(val));
   } catch {
     /* ignore */
   }
 };
 
 export const publishSettingsIfChanged = async (settings: SystemSettings): Promise<void> => {
+  const generation = getServerGeneration();
+  if (!isServerGenerationCurrent(generation)) return;
   // Pass 1: figure out what's changed. Plaintext paths use the
   // in-memory snapshot; encrypted paths AND credential connection
   // metadata compare against the persisted SHA-256 hash so
@@ -270,6 +283,7 @@ export const publishSettingsIfChanged = async (settings: SystemSettings): Promis
       // strings for the same field. Local-clear stays local.
       if (!isMeaningful(current)) continue;
       const currentHash = await sha256Hex(current);
+      if (!isServerGenerationCurrent(generation)) return;
       if (currentHash === getStoredEncryptedHash(path)) continue;
       encryptedChanged.push({ path, value: current, hash: currentHash });
       hasNewEncryptedContent = true;
@@ -280,6 +294,7 @@ export const publishSettingsIfChanged = async (settings: SystemSettings): Promis
       // devices alongside its credentials (#5141). Empty values stay local.
       if (!isMeaningful(current)) continue;
       const currentHash = await sha256Hex(current);
+      if (!isServerGenerationCurrent(generation)) return;
       if (currentHash === getStoredEncryptedHash(path)) continue;
       connectionChanged.push({ path, value: current, hash: currentHash });
     } else {
@@ -334,6 +349,7 @@ export const publishSettingsIfChanged = async (settings: SystemSettings): Promis
       // save retries the prompt.
     }
   }
+  if (!isServerGenerationCurrent(generation)) return;
 
   // Build the patch and fire one upsert.
   const patch: Record<string, unknown> = {};
@@ -381,6 +397,8 @@ export const applyRemoteSettings = (
   envConfig: EnvConfigType,
   record: SettingsRemoteRecord,
 ): void => {
+  const generation = getServerGeneration();
+  if (!isServerGenerationCurrent(generation)) return;
   const { settings, setSettings, saveSettings } = useSettingsStore.getState();
 
   // Persist cipher fingerprint regardless of patch content — the
@@ -408,7 +426,9 @@ export const applyRemoteSettings = (
     if (ENCRYPTED_PATHS.has(path) || CONNECTION_PATHS.has(path)) {
       // Both are push-hash tracked; the stored hash mirrors the just-applied
       // plaintext so the post-save publish hook sees no diff.
-      void sha256Hex(v).then((h) => setStoredEncryptedHash(path, h));
+      void sha256Hex(v).then((h) => {
+        if (isServerGenerationCurrent(generation)) setStoredEncryptedHash(path, h);
+      });
     } else {
       lastPublishedFields.set(path, JSON.parse(JSON.stringify(v)));
     }
@@ -416,7 +436,7 @@ export const applyRemoteSettings = (
 
   const merged: SystemSettings = mergeSettings(settings, patch);
   setSettings(merged);
-  saveSettings(envConfig, merged);
+  saveSettings(envConfig, merged, generation);
 
   // Mirror dictionarySettings into the customDictionaryStore so the
   // dictionary panel + reader popup re-render with the remote values
@@ -543,7 +563,11 @@ export const initSettingsSync = (initialSettings?: SystemSettings): void => {
     }
   }
   unsubscribe = useSettingsStore.subscribe((state, prev) => {
-    if (state.settings && state.settings !== prev?.settings) {
+    if (
+      state.settings &&
+      state.settings !== prev?.settings &&
+      state.settings.cloudSyncServerId === prev?.settings.cloudSyncServerId
+    ) {
       void publishSettingsIfChanged(state.settings);
     }
   });
@@ -563,7 +587,11 @@ export const __resetSettingsSyncForTests = (): void => {
       const keys: string[] = [];
       for (let i = 0; i < ls.length; i++) {
         const k = ls.key(i);
-        if (k && (k.startsWith(HASH_KEY_PREFIX) || k === CIPHER_KEY)) keys.push(k);
+        if (
+          k &&
+          (k.startsWith(HASH_KEY_PREFIX) || k === CIPHER_KEY || k.startsWith(`${CIPHER_KEY}:`))
+        )
+          keys.push(k);
       }
       for (const k of keys) ls.removeItem(k);
     } catch {

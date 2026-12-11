@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { QuotaType, UserPlan } from '@/types/quota';
 import {
@@ -11,32 +11,21 @@ import {
   setCachedCustomizationPurchased,
   setCachedUserPlan,
 } from '@/services/sync/cloudSyncProvider';
+import { isServerGenerationCurrent } from '@/services/runtimeConfig';
+import { useServerGeneration } from './useServerGeneration';
 import { useTranslation } from './useTranslation';
 
 export const useQuotaStats = (briefName = false) => {
+  const generation = useServerGeneration();
   const _ = useTranslation();
   const { token, user } = useAuth();
-  const [quotas, setQuotas] = useState<QuotaType[]>([]);
-  const [userProfilePlan, setUserProfilePlan] = useState<UserPlan | undefined>(undefined);
-  // Derived, not state: state lags one render behind a token change, which
-  // would briefly report the previous account's entitlement after a switch or
-  // a sign-out.
-  const customizationPurchased = useMemo(
-    () => (token ? getCustomizationPurchased(token) : false),
-    [token],
-  );
-
-  useEffect(() => {
+  const { quotas, userProfilePlan, customizationPurchased } = useMemo<{
+    quotas: QuotaType[];
+    userProfilePlan?: UserPlan;
+    customizationPurchased: boolean;
+  }>(() => {
     if (!user || !token) {
-      // Signing out must clear the module-level caches. They are read
-      // synchronously by non-React gates, so a stale entitlement would leave a
-      // signed-out session looking premium. Falling back to the restrictive
-      // side matches how these caches are documented to behave before the
-      // first auth resolution.
-      setUserProfilePlan(undefined);
-      setCachedUserPlan(undefined);
-      setCachedCustomizationPurchased(false);
-      return;
+      return { quotas: [], customizationPurchased: false };
     }
 
     const storagPlan = getStoragePlanData(token);
@@ -67,16 +56,21 @@ export const useQuotaStats = (briefName = false) => {
       unit: 'K',
       resetAt: translationResetAt,
     };
-    const profilePlan = getUserProfilePlan(token);
-    setUserProfilePlan(profilePlan);
+    return {
+      quotas: [storageQuota, translationQuota],
+      userProfilePlan: getUserProfilePlan(token),
+      customizationPurchased: getCustomizationPurchased(token),
+    };
+  }, [token, user, briefName, _]);
+
+  useEffect(() => {
+    if (!isServerGenerationCurrent(generation)) return;
     // Non-React modules (transferManager, syncCategories) need the plan
     // synchronously for the cloud-sync provider gate; cache it here, the
     // one place the plan is resolved from the JWT.
-    setCachedUserPlan(profilePlan);
+    setCachedUserPlan(userProfilePlan);
     setCachedCustomizationPurchased(customizationPurchased);
-    setQuotas([storageQuota, translationQuota]);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token, customizationPurchased]);
+  }, [userProfilePlan, customizationPurchased, generation]);
 
   return {
     quotas,

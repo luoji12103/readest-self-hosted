@@ -27,8 +27,11 @@ import {
 } from '@/app/library/utils/libraryUtils';
 import { getBookChangedAt, getPrimaryLanguage, pickFresherGroup } from '@/utils/book';
 import { isAudiobook, parseAbsFilePath } from '@/utils/audiobook';
+import { isServerGenerationCurrent, subscribeBeforeServerSwitch } from '@/services/runtimeConfig';
+import { useServerGeneration } from '@/hooks/useServerGeneration';
 
 export const useBooksSync = () => {
+  const generation = useServerGeneration();
   const _ = useTranslation();
   const { user } = useAuth();
   const { envConfig, appService } = useEnv();
@@ -44,9 +47,10 @@ export const useBooksSync = () => {
   const syncPendingRef = useRef(false);
   const handleAutoSyncRef = useRef<() => void>(() => {});
   const releaseSyncLock = useCallback(() => {
+    if (!isServerGenerationCurrent(generation)) return;
     isPullingRef.current = false;
     if (syncPendingRef.current) handleAutoSyncRef.current();
-  }, []);
+  }, [generation]);
 
   const getNewBooks = useCallback(() => {
     if (!user) return {};
@@ -88,6 +92,7 @@ export const useBooksSync = () => {
 
   const pullLibrary = useCallback(
     async (fullRefresh = false, verbose = false) => {
+      if (!isServerGenerationCurrent(generation)) return;
       // Providers are independently selectable (#5062): an enabled file
       // backend and Readest Cloud both run their own pass here, every
       // library-refresh surface — pull to refresh, the SettingsMenu sync
@@ -125,13 +130,13 @@ export const useBooksSync = () => {
         }
 
         let nativeSynced = 0;
-        if (runNativePull) {
+        if (runNativePull && isServerGenerationCurrent(generation)) {
           const library = useLibraryStore.getState().library;
           const since = (libraryLoaded && library.length === 0) || fullRefresh ? 0 : undefined;
           nativeSynced = (await syncBooks([], 'pull', since)) ?? 0;
         }
 
-        if (verbose) {
+        if (verbose && isServerGenerationCurrent(generation)) {
           // The native pull swallows its own errors (returns a count, never
           // throws), so it never contributes a "failed" leg here — matching
           // its pre-existing standalone behaviour. Only report failure when
@@ -148,13 +153,14 @@ export const useBooksSync = () => {
         releaseSyncLock();
       }
     },
-    [_, user, libraryLoaded, syncBooks, envConfig, releaseSyncLock],
+    [_, user, libraryLoaded, syncBooks, envConfig, releaseSyncLock, generation],
   );
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const handleAutoSync = useCallback(
     throttle(
       async () => {
+        if (!isServerGenerationCurrent(generation)) return;
         if (isPullingRef.current) {
           syncPendingRef.current = true;
           return;
@@ -178,7 +184,7 @@ export const useBooksSync = () => {
       SYNC_BOOKS_INTERVAL_SEC * 1000,
       { emitLast: true },
     ),
-    [syncBooks],
+    [syncBooks, generation],
   );
 
   useEffect(() => {
@@ -191,12 +197,12 @@ export const useBooksSync = () => {
   }, [user, library, handleAutoSync]);
 
   const pushLibrary = useCallback(async () => {
-    if (!user) return;
+    if (!user || !isServerGenerationCurrent(generation)) return;
     const newBooks = getNewBooks();
     if (newBooks.lastSyncedAt) {
       await syncBooks(newBooks?.books, 'push');
     }
-  }, [user, syncBooks, getNewBooks]);
+  }, [user, syncBooks, getNewBooks, generation]);
 
   useEffect(() => {
     if (!user || !useSyncInited || !libraryLoaded) return;
@@ -204,7 +210,7 @@ export const useBooksSync = () => {
   }, [user, useSyncInited, libraryLoaded, pullLibrary]);
 
   const updateLibrary = useCallback(async () => {
-    if (!syncedBooks?.length) return;
+    if (!syncedBooks?.length || !isServerGenerationCurrent(generation)) return;
 
     // A cloud row for a demo book can only be a stale one pushed before #5049.
     // Merging it back would write over the local demo row — and, for a demo
@@ -233,7 +239,11 @@ export const useBooksSync = () => {
     cloudBooks.sort((a, b) => a.updatedAt - b.updatedAt);
     const bookHashesInSynced = new Set(cloudBooks.map((book) => book.hash));
     const syncedByHash = new Map(cloudBooks.map((book) => [book.hash, book]));
-    const liveLibrary = useLibraryStore.getState().library;
+    // Cover downloads populate fields on their input books. Work on copies so
+    // an interrupted merge can't mutate the device's live library by reference.
+    const liveLibrary = useLibraryStore
+      .getState()
+      .library.map((book) => (bookHashesInSynced.has(book.hash) ? { ...book } : book));
     const oldBooks = liveLibrary.filter((book) => bookHashesInSynced.has(book.hash));
     // Books whose cover must be (re)fetched: never-downloaded, or a newer cover
     // edit arrived from another device (issue #4544). Captured before the
@@ -315,9 +325,11 @@ export const useBooksSync = () => {
         // eligible for retry even after their metadata clocks match.
         for (const book of batch) book.coverDownloadedAt = null;
       });
+      if (!isServerGenerationCurrent(generation)) return;
     }
 
     const updatedLibrary = await Promise.all(liveLibrary.map(processOldBook));
+    if (!isServerGenerationCurrent(generation)) return;
     setLibrary(updatedLibrary);
     appService?.saveLibraryBooks(updatedLibrary);
 
@@ -371,7 +383,9 @@ export const useBooksSync = () => {
         await appService?.downloadBookCovers(batch).catch((error) => {
           console.warn('Cover download failed; continuing library sync:', error);
         });
+        if (!isServerGenerationCurrent(generation)) return;
         await Promise.all(batch.map(processNewBook));
+        if (!isServerGenerationCurrent(generation)) return;
         const progress = Math.min((i + batchSize) / newBooks.length, 1);
         setSyncProgress(progress);
         setLibrary([...updatedLibrary]);
@@ -380,18 +394,31 @@ export const useBooksSync = () => {
     } catch (err) {
       console.error('Error updating new books:', err);
     } finally {
-      if (newBooks.length > 0) {
+      if (newBooks.length > 0 && isServerGenerationCurrent(generation)) {
         setIsSyncing(false);
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [syncedBooks]);
+  }, [syncedBooks, generation]);
 
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const debouncedUpdateLibrary = useCallback(
     debounce(() => updateLibrary(), 10000),
     [updateLibrary],
   );
+
+  useEffect(
+    () =>
+      subscribeBeforeServerSwitch(() => {
+        isPullingRef.current = false;
+        syncPendingRef.current = false;
+        setIsSyncing(false);
+        setSyncProgress(0);
+      }),
+    [setIsSyncing, setSyncProgress],
+  );
+
+  useEffect(() => () => debouncedUpdateLibrary.cancel(), [debouncedUpdateLibrary]);
 
   useEffect(() => {
     // Defer processing synced books until the library has been loaded from

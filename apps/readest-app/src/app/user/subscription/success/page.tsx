@@ -6,6 +6,7 @@ import { useAuth } from '@/context/AuthContext';
 import { useTranslation } from '@/hooks/useTranslation';
 import { getAPIBaseUrl, getNodeAPIBaseUrl } from '@/services/environment';
 import { getAccessToken } from '@/utils/access';
+import { fetchWithSession } from '@/utils/fetch';
 import { PlanType } from '@/types/quota';
 import { VerifiedIAP } from '@/libs/payment/iap/types';
 import Spinner from '@/components/Spinner';
@@ -54,12 +55,10 @@ const SuccessPageWithSearchParams = () => {
 
   const updateStripeSessionStatus = async () => {
     try {
-      const token = await getAccessToken();
-      const response = await fetch(getStripeCheckUrl(), {
+      const response = await fetchWithSession(getStripeCheckUrl(), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({ sessionId }),
       });

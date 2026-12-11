@@ -4,6 +4,10 @@ import { migrate } from '@/services/database/migrate';
 import { getMigrations } from '@/services/database/migrations';
 import { StatisticsDb } from '@/services/statistics/statisticsDb';
 import { pushStats, pullStats } from '@/services/statistics/statsSync';
+import {
+  saveCustomServerConfig,
+  setCustomServerConfigStorageAdapter,
+} from '@/services/customServerConfig';
 
 async function db() {
   const d = await NodeDatabaseService.open(':memory:');
@@ -87,5 +91,42 @@ describe('statsSync', () => {
     const book = await stats.getBookByMd5('m');
     expect(book!.total_read_pages).toBe(3); // pages 1, 2, 3 all applied across pages
     expect(await stats.getCursor('pull')).toBe(2000);
+  });
+
+  it('keeps local reading events and discards a late pull after a server switch', async () => {
+    const stats = await db();
+    const id = await stats.upsertBook({ bookMd5: 'local', title: 'Local', authors: '' });
+    await stats.insertPageEvent(id, { page: 1, startTime: 100, duration: 5, totalPages: 9 });
+    vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
+    const values = new Map<string, string>();
+    setCustomServerConfigStorageAdapter({
+      getItem: (key) => values.get(key) ?? null,
+      setItem: (key, value) => values.set(key, value),
+    });
+    try {
+      const client = {
+        pullChanges: vi
+          .fn()
+          .mockImplementationOnce(async () => {
+            await saveCustomServerConfig({
+              serverBaseUrl: 'https://new.example.test',
+              apiBaseUrl: 'https://new.example.test',
+              supabaseUrl: 'https://auth.new.example.test',
+              supabaseAnonKey: 'anon-key',
+              fetchedAt: 1,
+            });
+            return { statBooks: [{ book_hash: 'old-server', title: 'Remote', authors: '' }] };
+          })
+          .mockResolvedValue({}),
+      };
+      await pullStats(stats, client as never);
+      expect(await stats.getBookByMd5('old-server')).toBeNull();
+      expect((await stats.getEventsForPush(0)).events.map(({ bookMd5 }) => bookMd5)).toEqual([
+        'local',
+      ]);
+    } finally {
+      setCustomServerConfigStorageAdapter(null);
+      vi.unstubAllEnvs();
+    }
   });
 });

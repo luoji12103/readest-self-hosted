@@ -1,6 +1,7 @@
 import type { StatisticsDb } from './statisticsDb';
 import type { SyncClient, StatPageRecord, StatBookRecord } from '@/libs/sync';
 import type { PageStatEvent, StatBook } from '@/types/statistics';
+import { getServerGeneration, isServerGenerationCurrent } from '@/services/runtimeConfig';
 
 type PushClient = Pick<SyncClient, 'pushChanges'>;
 type PullClient = Pick<SyncClient, 'pullChanges'>;
@@ -30,12 +31,18 @@ const PULL_PAGE = 1000;
  * backlog over flaky network) resumes from the last chunk rather than restarting.
  */
 export async function pushStats(stats: StatisticsDb, client: PushClient): Promise<void> {
-  const cursor = await stats.getCursor('push');
+  const generation = getServerGeneration();
+  if (!isServerGenerationCurrent(generation)) return;
+  const key = generation.authStorageId
+    ? (`readest:${generation.authStorageId}:push` as const)
+    : 'push';
+  const cursor = await stats.getCursor(key);
   const { events, books } = await stats.getEventsForPush(cursor);
   if (events.length === 0) return;
   const bookByHash = new Map(books.map((b) => [b.bookMd5, b]));
   let i = 0;
   while (i < events.length) {
+    if (!isServerGenerationCurrent(generation)) return;
     let end = Math.min(i + PUSH_CHUNK, events.length);
     // Never split a start_time across chunks — advancing the push cursor past it
     // would drop the remaining same-second events (e.g. split-view) on resume.
@@ -51,7 +58,8 @@ export async function pushStats(stats: StatisticsDb, client: PushClient): Promis
       if (b) chunkBooks.push(toWireBook(b));
     }
     await client.pushChanges({ statBooks: chunkBooks, statPages: chunk.map(toWirePage) });
-    await stats.setCursor('push', chunk[chunk.length - 1]!.startTime);
+    if (!isServerGenerationCurrent(generation)) return;
+    await stats.setCursor(key, chunk[chunk.length - 1]!.startTime);
     i = end;
   }
 }
@@ -64,9 +72,16 @@ export async function pushStats(stats: StatisticsDb, client: PushClient): Promis
  * skips rows that share an `updated_at`.
  */
 export async function pullStats(stats: StatisticsDb, client: PullClient): Promise<void> {
-  for (;;) {
-    const since = await stats.getCursor('pull');
+  const generation = getServerGeneration();
+  const isCurrent = () => isServerGenerationCurrent(generation);
+  const key = generation.authStorageId
+    ? (`readest:${generation.authStorageId}:pull` as const)
+    : 'pull';
+  while (isCurrent()) {
+    const since = await stats.getCursor(key);
+    if (!isCurrent()) return;
     const res = await client.pullChanges(since, 'stats', undefined, undefined, PULL_PAGE);
+    if (!isCurrent()) return;
     const wireBooks = (res.statBooks ?? []) as StatBookRecord[];
     const wirePages = (res.statPages ?? []) as StatPageRecord[];
     if (wireBooks.length === 0 && wirePages.length === 0) break;
@@ -82,12 +97,13 @@ export async function pullStats(stats: StatisticsDb, client: PullClient): Promis
       duration: p.duration,
       totalPages: p.total_pages,
     }));
-    await stats.applyRemoteEvents(books, events);
+    await stats.applyRemoteEvents(books, events, isCurrent);
+    if (!isCurrent()) return;
     // Advance the cursor to the newest page-event updated_at_ms. Stop when a
     // page yields no further page-event progress (covers the empty-pages and
     // the all-books-no-pages cases, and guards against a stalled cursor).
     const newest = wirePages.reduce((m, p) => Math.max(m, p.updated_at_ms ?? 0), since);
     if (newest <= since) break;
-    await stats.setCursor('pull', newest);
+    await stats.setCursor(key, newest);
   }
 }

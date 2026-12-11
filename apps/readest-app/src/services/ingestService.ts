@@ -6,11 +6,17 @@ import { isReadestCloudStorageActive } from '@/services/sync/cloudSyncProvider';
 import { normalizeFilePathForIndex } from '@/services/bookService';
 import { isContentURI, isValidURL } from '@/utils/misc';
 import { isPseStreamFileName } from '@/services/opds/pseStream';
+import {
+  getServerGeneration,
+  isServerGenerationCurrent,
+  type ServerGeneration,
+} from './runtimeConfig';
 
 export interface IngestFileDeps {
   appService: AppService;
   settings: SystemSettings;
   isLoggedIn: boolean;
+  serverGeneration?: ServerGeneration;
   /**
    * Pre-resolved absolute path to Readest's own `Books/` directory. When
    * provided, any source file already living under this prefix is excluded
@@ -155,6 +161,7 @@ export async function ingestFile(
   deps: IngestFileDeps,
 ): Promise<Book | null> {
   const { appService, settings, isLoggedIn, appBooksPrefix } = deps;
+  const generation = deps.serverGeneration ?? getServerGeneration();
 
   const inPlaceRoots = settings.externalLibraryFolders ?? [];
   const inPlace = shouldImportInPlace(
@@ -208,6 +215,7 @@ export async function ingestFile(
     inPlace,
   });
   if (!book) return null;
+  if (deps.serverGeneration && !isServerGenerationCurrent(generation)) return null;
 
   // Tri-state: undefined leaves whatever group the existing
   // (deduped) book already had untouched; an explicit string —
@@ -256,6 +264,7 @@ export async function ingestFile(
   if (
     !opts.transient &&
     isLoggedIn &&
+    isServerGenerationCurrent(generation) &&
     !book.uploadedAt &&
     (opts.forceUpload || settings.syncCategories?.book !== false) &&
     isReadestCloudStorageActive(settings)

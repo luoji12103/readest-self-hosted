@@ -1,3 +1,5 @@
+import { checkAbort } from '@/utils/serverFetch';
+import { getServerGeneration, subscribeBeforeServerSwitch } from '@/services/customServerConfig';
 import { isWrongPassphraseError, SyncError } from '@/libs/errors';
 import type { CipherEnvelope } from '@/types/replica';
 import { replicaSyncClient } from '@/libs/replicaSyncClient';
@@ -100,7 +102,9 @@ export class CryptoSession {
    * `invalidatePassphrase`.
    */
   async unlock(passphrase: string, opts: UnlockOptions = {}): Promise<void> {
+    const { signal } = getServerGeneration();
     const rows = await this.client.listReplicaKeys();
+    checkAbort(signal);
     if (rows.length === 0) {
       throw new SyncError(
         'NO_PASSPHRASE',
@@ -117,9 +121,10 @@ export class CryptoSession {
       // Leave nothing half-derived behind: a rejected candidate must not
       // sit in this.keys / this.passphrase where isUnlocked() would
       // report a working session.
-      this.lock();
+      if (!signal.aborted) this.lock();
       throw err;
     }
+    checkAbort(signal);
     await this.persistPassphrase(passphrase);
   }
 
@@ -164,13 +169,15 @@ export class CryptoSession {
    * encrypting.
    */
   async forget(): Promise<void> {
+    const { signal } = getServerGeneration();
     await this.client.forgetReplicaKeys();
+    checkAbort(signal);
     try {
       await this.store().clear();
     } catch (err) {
       console.warn('[cryptoSession] failed to clear passphrase store', err);
     }
-    this.lock();
+    if (!signal.aborted) this.lock();
   }
 
   /**
@@ -180,11 +187,14 @@ export class CryptoSession {
    * passphrase to the configured store.
    */
   async setup(passphrase: string): Promise<void> {
+    const { signal } = getServerGeneration();
     const row = await this.client.createReplicaKey(PBKDF2_ALG);
+    checkAbort(signal);
     this.ingestRows([row]);
     this.passphrase = passphrase;
     this.activeSaltId = row.saltId;
     await this.deriveKeyFor(row.saltId);
+    checkAbort(signal);
     await this.persistPassphrase(passphrase);
   }
 
@@ -200,11 +210,13 @@ export class CryptoSession {
    * passphrase modal on every app launch on native.
    */
   async tryRestoreFromStore(): Promise<boolean> {
+    const { signal } = getServerGeneration();
     if (this.isUnlocked()) return true;
     try {
       const saved = await this.store().get();
-      if (!saved) return false;
+      if (!saved || signal.aborted) return false;
       const rows = await this.client.listReplicaKeys();
+      if (signal.aborted) return false;
       if (rows.length === 0) {
         // Account has no salt: stale local entry. Clean it up so the
         // next prompt path runs setup() cleanly.
@@ -215,9 +227,9 @@ export class CryptoSession {
       this.passphrase = saved;
       this.activeSaltId = rows[0]!.saltId;
       await this.deriveKeyFor(this.activeSaltId);
-      return true;
+      return !signal.aborted;
     } catch (err) {
-      console.warn('[cryptoSession] silent restore failed', err);
+      if (!signal.aborted) console.warn('[cryptoSession] silent restore failed', err);
       return false;
     }
   }
@@ -260,6 +272,7 @@ export class CryptoSession {
   }
 
   private async deriveKeyFor(saltId: string): Promise<CryptoKey> {
+    const { signal } = getServerGeneration();
     const cached = this.keys.get(saltId);
     if (cached) return cached;
     if (!this.passphrase) {
@@ -268,6 +281,7 @@ export class CryptoSession {
     let salt = this.salts.get(saltId);
     if (!salt) {
       const rows = await this.client.listReplicaKeys();
+      checkAbort(signal);
       this.ingestRows(rows);
       salt = this.salts.get(saltId);
       if (!salt) {
@@ -275,9 +289,15 @@ export class CryptoSession {
       }
     }
     const key = await derivePbkdf2Key(this.passphrase, salt.bytes, this.iterations);
+    checkAbort(signal);
     this.keys.set(saltId, key);
     return key;
   }
 }
 
 export const cryptoSession = new CryptoSession();
+
+subscribeBeforeServerSwitch(({ external }) => {
+  if (external) cryptoSession.lock();
+  else void cryptoSession.invalidatePassphrase();
+});

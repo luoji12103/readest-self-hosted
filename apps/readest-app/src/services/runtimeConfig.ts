@@ -1,5 +1,13 @@
 import { getCustomServerRuntimeConfig } from './customServerConfig';
 
+export {
+  getServerGeneration,
+  isServerGenerationCurrent,
+  subscribeBeforeServerSwitch,
+  subscribeServerSwitch,
+} from './customServerConfig';
+export type { ServerGeneration } from './customServerConfig';
+
 export interface ReadestRuntimeConfig {
   supabaseUrl?: string | undefined;
   supabaseAnonKey?: string | undefined;
