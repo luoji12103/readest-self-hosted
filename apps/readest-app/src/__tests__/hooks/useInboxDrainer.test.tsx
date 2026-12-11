@@ -31,6 +31,10 @@ vi.mock('@/services/send/inboxDrainer', () => ({
 
 import { drainInbox } from '@/services/send/inboxDrainer';
 import { useInboxDrainer } from '@/hooks/useInboxDrainer';
+import { clearCustomServerConfig, saveCustomServerConfig } from '@/services/customServerConfig';
+import { ingestFile } from '@/services/ingestService';
+import { convertToEpubWithWorker } from '@/services/send/conversion/conversionWorker';
+import type { DBSendInboxItem } from '@/types/sendRecords';
 
 const { readFlowState } = await import('@/services/sync/dataFlow/log');
 const mockedDrain = vi.mocked(drainInbox);
@@ -149,5 +153,47 @@ describe('useInboxDrainer', () => {
     renderHook(() => useInboxDrainer());
     await advance(0);
     expect(mockedDrain).toHaveBeenCalledTimes(2);
+  });
+
+  test('discards a converted inbox item from the previous server and starts a fresh drain', async () => {
+    const convert = vi.mocked(convertToEpubWithWorker);
+    let finishConversion!: (file: Awaited<ReturnType<typeof convertToEpubWithWorker>>) => void;
+    convert.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishConversion = resolve;
+      }),
+    );
+    const article = { kind: 'url', url: 'https://article.test' } as DBSendInboxItem;
+    mockedDrain.mockImplementationOnce(async ({ resolvePayload, importItem }) => {
+      const file = await resolvePayload(article);
+      await importItem(file, article);
+      return { processed: 1, failed: 0 };
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('<article>Old draft</article>')),
+    );
+    try {
+      renderHook(() => useInboxDrainer());
+      await advance(0);
+      expect(convert).toHaveBeenCalledOnce();
+      await act(async () => {
+        await saveCustomServerConfig({
+          serverBaseUrl: 'https://next.example.test',
+          apiBaseUrl: 'https://next.example.test',
+          fetchedAt: 1,
+        });
+      });
+      finishConversion({ file: new File(['epub'], 'book.epub') } as Awaited<
+        ReturnType<typeof convertToEpubWithWorker>
+      >);
+      await advance(0);
+      expect(ingestFile).not.toHaveBeenCalled();
+      expect(mockedDrain).toHaveBeenCalledTimes(2);
+    } finally {
+      cleanup();
+      await clearCustomServerConfig();
+      vi.unstubAllGlobals();
+    }
   });
 });

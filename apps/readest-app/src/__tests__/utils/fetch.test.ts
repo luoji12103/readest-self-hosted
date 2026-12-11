@@ -195,3 +195,35 @@ describe('fetchWithAuth', () => {
     );
   });
 });
+
+// In older WebViews fetch resolves before body consumption, just as in modern ones.
+it('cancels the streaming body after headers when AbortSignal.any is unavailable', async () => {
+  const { fetchForServer } = await import('@/utils/serverFetch');
+  const any = Object.getOwnPropertyDescriptor(AbortSignal, 'any');
+  Object.defineProperty(AbortSignal, 'any', { configurable: true, value: undefined });
+  try {
+    const server = new AbortController();
+    const caller = new AbortController();
+    const result = await fetchForServer(
+      server.signal,
+      'https://a.example.test/audio',
+      { signal: caller.signal },
+      async (_url, init) =>
+        new Response(
+          new ReadableStream({
+            start(stream) {
+              init?.signal?.addEventListener('abort', () =>
+                stream.error(new Error('stream cancelled')),
+              );
+            },
+          }),
+        ),
+    );
+    const body = result.arrayBuffer();
+    server.abort();
+    await expect(body).rejects.toThrow('stream cancelled');
+  } finally {
+    if (any) Object.defineProperty(AbortSignal, 'any', any);
+    else Reflect.deleteProperty(AbortSignal, 'any');
+  }
+});

@@ -653,6 +653,7 @@ export interface SystemSettings {
    * pulled row per kind. Absent kinds pull from the beginning.
    */
   lastSyncedAtReplicas?: Record<string, string>;
+  cloudSyncServerId?: string | undefined;
   /**
    * Per-category sync toggles. Missing keys default to ON. The
    * 'progress' category gates the existing book-config (reading

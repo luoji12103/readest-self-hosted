@@ -1,5 +1,6 @@
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
 import { jwtDecode } from 'jwt-decode';
+import { v4 as uuidv4 } from 'uuid';
 
 export interface PublicReadestClientConfig {
   apiBaseUrl?: string | undefined;
@@ -28,7 +29,7 @@ export interface ManualCustomServerConfigInput {
 interface StorageAdapter {
   getItem: (key: string) => string | null;
   setItem: (key: string, value: string) => void;
-  removeItem: (key: string) => void;
+  removeItem?: (key: string) => void;
 }
 
 export type CustomServerConfigErrorCode =
@@ -72,10 +73,6 @@ interface ResolveCustomServerConfigOptions extends NormalizeUrlOptions {
   maxResponseBytes?: number;
 }
 
-interface SaveCustomServerConfigOptions {
-  resetSession?: boolean;
-}
-
 const CUSTOM_SERVER_CONFIG_KEY = 'readest_custom_server_config_v1';
 
 const PUBLIC_CONFIG_SOURCES = [
@@ -103,10 +100,6 @@ const getStorageAdapter = (): StorageAdapter | null => {
   if (storageAdapter) return storageAdapter;
   if (typeof window === 'undefined') return null;
   return window.localStorage;
-};
-
-export const setCustomServerConfigStorageAdapter = (adapter: StorageAdapter | null) => {
-  storageAdapter = adapter;
 };
 
 const isDevelopmentBuild = () => process.env['NODE_ENV'] === 'development';
@@ -474,7 +467,14 @@ const fetchConnectivityProbe = async (
   );
 
   try {
-    return await fetchImpl(url, { ...init, signal: controller.signal });
+    // Browser fetch uses redirect; Tauri's native HTTP plugin uses maxRedirections.
+    const options = {
+      ...init,
+      redirect: 'error' as const,
+      maxRedirections: 0,
+      signal: controller.signal,
+    };
+    return await fetchImpl(url, options);
   } catch (error) {
     if (controller.signal.aborted) {
       throw new CustomServerConfigError('request-timeout', 'Connection request timed out.');
@@ -565,77 +565,183 @@ export const createManualCustomServerConfig = async (
 
 const hasSameEffectiveServerConfig = (
   previous: CustomServerConfig | null,
-  next: CustomServerConfig,
+  next: CustomServerConfig | null,
 ) =>
-  previous !== null &&
-  previous.serverBaseUrl === next.serverBaseUrl &&
-  previous.apiBaseUrl === next.apiBaseUrl &&
-  (previous.supabaseUrl ?? '') === (next.supabaseUrl ?? '') &&
-  (previous.supabaseAnonKey ?? '') === (next.supabaseAnonKey ?? '');
+  previous?.serverBaseUrl === next?.serverBaseUrl &&
+  previous?.apiBaseUrl === next?.apiBaseUrl &&
+  (previous?.supabaseUrl ?? '') === (next?.supabaseUrl ?? '') &&
+  (previous?.supabaseAnonKey ?? '') === (next?.supabaseAnonKey ?? '');
 
-export const saveCustomServerConfig = async (
-  config: CustomServerConfig,
-  { resetSession = false }: SaveCustomServerConfigOptions = {},
-) => {
-  const storage = getStorageAdapter();
-  const previous = loadCustomServerConfig();
-  storage?.setItem(CUSTOM_SERVER_CONFIG_KEY, JSON.stringify(config));
+interface StoredServerConfig {
+  config: CustomServerConfig | null;
+  authStorageId: string | null;
+}
 
-  if (resetSession && !hasSameEffectiveServerConfig(previous, config)) {
-    const { clearAuthSessionForServerChange } = await import('@/helpers/auth');
-    await clearAuthSessionForServerChange();
-  }
-};
+export type ServerGeneration = Readonly<{ signal: AbortSignal; authStorageId: string | null }>;
 
-export const loadCustomServerConfig = (): CustomServerConfig | null => {
-  const storage = getStorageAdapter();
-  if (!storage) return null;
-
-  const raw = storage.getItem(CUSTOM_SERVER_CONFIG_KEY);
-  if (!raw) return null;
-
+const parseStoredServerConfig = (raw: string | null): StoredServerConfig => {
+  const empty = { config: null, authStorageId: null };
+  if (!raw) return empty;
   try {
     const parsed = JSON.parse(raw) as unknown;
-    if (!isPlainObject(parsed)) return null;
+    if (!isPlainObject(parsed)) return empty;
     const serverBaseUrl = parsed['serverBaseUrl'];
     const apiBaseUrl = parsed['apiBaseUrl'];
     const fetchedAt = parsed['fetchedAt'];
+    const authStorageId =
+      typeof parsed['authStorageId'] === 'string' ? parsed['authStorageId'] : null;
     if (
       typeof serverBaseUrl !== 'string' ||
       typeof apiBaseUrl !== 'string' ||
       typeof fetchedAt !== 'number'
     ) {
-      return null;
+      return { config: null, authStorageId };
     }
 
     return {
-      serverBaseUrl,
-      apiBaseUrl,
-      supabaseUrl:
-        typeof parsed['supabaseUrl'] === 'string' ? (parsed['supabaseUrl'] as string) : undefined,
-      supabaseAnonKey:
-        typeof parsed['supabaseAnonKey'] === 'string'
-          ? (parsed['supabaseAnonKey'] as string)
-          : undefined,
-      fetchedAt,
+      authStorageId,
+      config: {
+        serverBaseUrl,
+        apiBaseUrl,
+        supabaseUrl: typeof parsed['supabaseUrl'] === 'string' ? parsed['supabaseUrl'] : undefined,
+        supabaseAnonKey:
+          typeof parsed['supabaseAnonKey'] === 'string' ? parsed['supabaseAnonKey'] : undefined,
+        fetchedAt,
+      },
     };
   } catch {
-    return null;
+    return empty;
   }
 };
 
-export const clearCustomServerConfig = async ({
-  resetSession = false,
-}: SaveCustomServerConfigOptions = {}) => {
-  const previous = loadCustomServerConfig();
+const readStoredServerConfig = () => getStorageAdapter()?.getItem(CUSTOM_SERVER_CONFIG_KEY) ?? null;
+
+let activeServerConfig: StoredServerConfig | undefined;
+let activeRawConfig: string | null;
+let generationController = new AbortController();
+let serverGeneration: ServerGeneration | undefined;
+
+export const setCustomServerConfigStorageAdapter = (adapter: StorageAdapter | null) => {
+  storageAdapter = adapter;
+  activeServerConfig = undefined;
+  serverGeneration = undefined;
+  generationController.abort();
+  generationController = new AbortController();
+};
+
+const getActiveServerConfig = () => {
+  if (!activeServerConfig) {
+    activeRawConfig = readStoredServerConfig();
+    activeServerConfig = parseStoredServerConfig(activeRawConfig);
+  }
+  return activeServerConfig;
+};
+
+export const getServerGeneration = (): ServerGeneration => {
+  const authStorageId = getActiveServerConfig().authStorageId;
+  return (serverGeneration ??= { signal: generationController.signal, authStorageId });
+};
+
+const hasSameActivation = (a: StoredServerConfig, b: StoredServerConfig) =>
+  a.authStorageId === b.authStorageId && hasSameEffectiveServerConfig(a.config, b.config);
+
+export const isServerGenerationCurrent = (generation: ServerGeneration): boolean => {
+  if (generation.signal.aborted || generation !== getServerGeneration()) return false;
+  if (!isTauriClientBuild() || typeof window === 'undefined') return true;
+  // Another WebView's storage update is visible before its storage event arrives here.
+  const raw = readStoredServerConfig();
+  return (
+    raw === activeRawConfig ||
+    hasSameActivation(getActiveServerConfig(), parseStoredServerConfig(raw))
+  );
+};
+
+type BeforeSwitchListener = (options: { external: boolean }) => void;
+const beforeSwitchListeners = new Set<BeforeSwitchListener>();
+const switchCleanupListeners = new Set<() => void>();
+const switchListeners = new Set<() => void>();
+
+export const subscribeBeforeServerSwitch = (listener: BeforeSwitchListener) => {
+  beforeSwitchListeners.add(listener);
+  return () => {
+    beforeSwitchListeners.delete(listener);
+  };
+};
+
+/** Runs after observers have detached, while the previous configuration is still active. */
+export const subscribeServerSwitchCleanup = (listener: () => void) => {
+  switchCleanupListeners.add(listener);
+  return () => {
+    switchCleanupListeners.delete(listener);
+  };
+};
+
+export const subscribeServerSwitch = (listener: () => void) => {
+  switchListeners.add(listener);
+  return () => {
+    switchListeners.delete(listener);
+  };
+};
+
+const notify = <A extends unknown[]>(listeners: Set<(...args: A) => void>, ...args: A) => {
+  for (const listener of [...listeners]) {
+    try {
+      listener(...args);
+    } catch (error) {
+      console.error('Server switch listener failed:', error);
+    }
+  }
+};
+
+const applyServerConfig = (next: StoredServerConfig, raw: string | null, write?: () => void) => {
+  const changing = !hasSameActivation(getActiveServerConfig(), next);
+  if (changing) {
+    generationController.abort();
+    notify(beforeSwitchListeners, { external: !write });
+    notify(switchCleanupListeners);
+  }
+  try {
+    write?.();
+    activeRawConfig = raw;
+    activeServerConfig = next;
+  } finally {
+    if (changing) {
+      generationController = new AbortController();
+      serverGeneration = undefined;
+      notify(switchListeners);
+    }
+  }
+};
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (event) => {
+    if (!isTauriClientBuild() || event.storageArea !== window.localStorage) return;
+    if (event.key !== CUSTOM_SERVER_CONFIG_KEY && event.key !== null) return;
+    const raw = readStoredServerConfig();
+    if (raw !== activeRawConfig) applyServerConfig(parseStoredServerConfig(raw), raw);
+  });
+}
+
+const setCustomServerConfig = (config: CustomServerConfig | null) => {
+  const rawConfig = readStoredServerConfig();
+  if (activeServerConfig && rawConfig !== activeRawConfig) {
+    applyServerConfig(parseStoredServerConfig(rawConfig), rawConfig);
+  }
+  const active = getActiveServerConfig();
+  const changing = !hasSameEffectiveServerConfig(active.config, config);
+  const authStorageId = changing ? uuidv4() : active.authStorageId;
+  if (!config && !changing) return;
+  // Persist the activation with the config in one write, including on reset to the default.
+  const raw = JSON.stringify({ ...config, authStorageId });
   const storage = getStorageAdapter();
-  storage?.removeItem(CUSTOM_SERVER_CONFIG_KEY);
-
-  if (resetSession && previous) {
-    const { clearAuthSessionForServerChange } = await import('@/helpers/auth');
-    await clearAuthSessionForServerChange();
-  }
+  applyServerConfig({ config, authStorageId }, raw, () => {
+    storage?.setItem(CUSTOM_SERVER_CONFIG_KEY, raw);
+  });
 };
+
+export const saveCustomServerConfig = (config: CustomServerConfig) => setCustomServerConfig(config);
+export const clearCustomServerConfig = () => setCustomServerConfig(null);
+export const loadCustomServerConfig = () => getActiveServerConfig().config;
 
 export const getCustomServerRuntimeConfig = (): PublicReadestClientConfig | null => {
   const config = loadCustomServerConfig();

@@ -5,6 +5,7 @@ import { ReactNode } from 'react';
 import { PostHogProvider } from 'posthog-js/react';
 import { applyPostHogConsent, getTelemetryDecision } from '@/utils/telemetry';
 import { getAppVersion } from '@/utils/version';
+import { getStoredAppUser } from '@/services/appAuthStorage';
 
 const posthogUrl =
   process.env['NEXT_PUBLIC_POSTHOG_HOST'] ||
@@ -54,8 +55,8 @@ export const initPostHog = () => {
   posthog.register_for_session({ $app_version: getAppVersion() });
   // AuthContext identifies a restored session at boot, usually before this
   // runs, and PostHog drops calls made before init. Identify it again here.
-  const storedUser = localStorage.getItem('user');
-  if (storedUser) posthog.identify((JSON.parse(storedUser) as { id: string }).id);
+  const storedUser = getStoredAppUser();
+  if (storedUser) posthog.identify(storedUser.id);
 };
 
 export const CSPostHogProvider = ({ children }: { children: ReactNode }) => {

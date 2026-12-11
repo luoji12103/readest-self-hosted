@@ -48,6 +48,8 @@ import SharedLinksSection from './components/SharedLinksSection';
 import { SyncPassphraseSection } from './components/SyncPassphraseSection';
 import { SyncCategoriesSection } from './components/SyncCategoriesSection';
 import Checkout from './components/Checkout';
+import { isServerGenerationCurrent } from '@/services/runtimeConfig';
+import { useServerGeneration } from '@/hooks/useServerGeneration';
 
 type CheckoutState = {
   clientSecret: string;
@@ -56,6 +58,7 @@ type CheckoutState = {
 };
 
 const ProfilePage = () => {
+  const generation = useServerGeneration();
   const _ = useTranslation();
   const router = useAppRouter();
   const { appService } = useEnv();
@@ -133,7 +136,7 @@ const ProfilePage = () => {
   };
 
   const handleStripeSubscribe = async (productId?: string, planType: PlanType = 'subscription') => {
-    if (!productId) return;
+    if (!productId || !isServerGenerationCurrent(generation)) return;
 
     // Someone who already holds a subscription changes plan or billing period
     // in the billing portal. Opening a second checkout session would leave the
@@ -149,6 +152,7 @@ const ProfilePage = () => {
         productId,
         planType,
       );
+      if (!isServerGenerationCurrent(generation)) return;
 
       const foundPlan = availablePlans.find((plan) => plan.productId === productId);
 
@@ -171,6 +175,7 @@ const ProfilePage = () => {
         await redirectToStripeCheckout(url);
       }
     } catch (error) {
+      if (!isServerGenerationCurrent(generation)) return;
       const errorMessage = error instanceof Error ? error.message : 'Unknown error';
       handleStripeCheckoutError(errorMessage);
       eventDispatcher.dispatch('toast', {
@@ -184,19 +189,20 @@ const ProfilePage = () => {
 
   const handleCheckoutSuccess = useCallback(
     (sessionId: string) => {
+      if (!isServerGenerationCurrent(generation)) return;
       setShowEmbeddedCheckout(false);
       router.push(getStripeSubscriptionSuccessUrl(sessionId));
     },
-    [router],
+    [router, generation],
   );
 
   const handleIAPSubscribe = async (productId?: string) => {
-    if (!productId) return;
+    if (!productId || !isServerGenerationCurrent(generation)) return;
 
     setLoading(true);
     try {
       const purchase = await purchaseIAPProduct(productId);
-      if (purchase) {
+      if (purchase && isServerGenerationCurrent(generation)) {
         router.push(getIAPSubscriptionSuccessUrl(purchase));
       }
     } catch (error) {
@@ -207,9 +213,11 @@ const ProfilePage = () => {
   };
 
   const handleIAPRestorePurchase = async () => {
+    if (!isServerGenerationCurrent(generation)) return;
     setLoading(true);
     try {
       const purchases = await restoreIAPPurchases();
+      if (!isServerGenerationCurrent(generation)) return;
       if (purchases.length > 0) {
         // Restored one-time purchases (storage add-ons) may still be
         // unconsumed on Google Play, blocking repurchase; re-verifying lets
@@ -217,10 +225,13 @@ const ProfilePage = () => {
         // record a purchase whose original verification never reached the
         // server, so re-verify those too.
         await verifyGooglePurchaseProducts(purchases);
+        if (!isServerGenerationCurrent(generation)) return;
         await verifyApplePurchaseProducts(purchases);
+        if (!isServerGenerationCurrent(generation)) return;
         if (!(await refresh())) {
           throw new Error('Failed to refresh session after restoring purchases');
         }
+        if (!isServerGenerationCurrent(generation)) return;
         const restoredSubscriptions = purchases
           .filter((p) => !isPurchaseProduct(p.productId))
           .sort((a, b) => new Date(b.purchaseDate).getTime() - new Date(a.purchaseDate).getTime());
@@ -243,6 +254,7 @@ const ProfilePage = () => {
         });
       }
     } catch (error) {
+      if (!isServerGenerationCurrent(generation)) return;
       console.error('Failed to restore purchases:', error);
       eventDispatcher.dispatch('toast', {
         type: 'info',
@@ -253,11 +265,14 @@ const ProfilePage = () => {
   };
 
   const openStripePortal = async (flow?: StripePortalFlow) => {
+    if (!isServerGenerationCurrent(generation)) return;
     setLoading(true);
     try {
       const url = await createStripePortalSession(flow);
+      if (!isServerGenerationCurrent(generation)) return;
       await redirectToStripePortal(url);
     } catch (error) {
+      if (!isServerGenerationCurrent(generation)) return;
       console.error('Error creating portal session:', error);
       eventDispatcher.dispatch('toast', {
         type: 'info',
@@ -419,4 +434,9 @@ const ProfilePage = () => {
   );
 };
 
-export default ProfilePage;
+const Profile = () => {
+  const { authStorageId } = useServerGeneration();
+  return <ProfilePage key={authStorageId ?? 'default'} />;
+};
+
+export default Profile;

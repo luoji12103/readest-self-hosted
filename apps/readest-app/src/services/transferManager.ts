@@ -4,6 +4,7 @@ import { useTransferStore, TransferItem, ReplicaTransferFile } from '@/store/tra
 import { useSettingsStore } from '@/store/settingsStore';
 import {
   getActiveFileSyncBackends,
+  getEnabledFileSyncBackends,
   isReadestCloudStorageActive,
 } from '@/services/sync/cloudSyncProvider';
 import { recordFlow } from '@/services/sync/dataFlow/log';
@@ -13,6 +14,13 @@ import { createProgressThrottle, ProgressHandler, ProgressPayload } from '@/util
 import { eventDispatcher } from '@/utils/event';
 import { isAbsOfflineCapable, isAudiobook } from '@/utils/audiobook';
 import { getTransferMessages } from './transferMessages';
+import { isTauriAppPlatform } from './environment';
+import {
+  getServerGeneration,
+  isServerGenerationCurrent,
+  subscribeBeforeServerSwitch,
+  subscribeServerSwitch,
+} from './runtimeConfig';
 
 const TRANSFER_QUEUE_KEY = 'readest_transfer_queue';
 const RETRY_DELAY_BASE_MS = 2000;
@@ -53,7 +61,48 @@ class TransferManager {
     this.readyResolve = resolve;
   });
 
-  private constructor() {}
+  private constructor() {
+    subscribeBeforeServerSwitch(({ external }) => {
+      if (!this.isReady() || !isTauriAppPlatform()) return;
+      const { transfers } = useTransferStore.getState();
+      const remaining = Object.fromEntries(
+        Object.entries(transfers).filter(([id, transfer]) => {
+          if (!this.isReadestJob(transfer)) return true;
+          this.abortControllers.get(id)?.abort();
+          return false;
+        }),
+      );
+      useTransferStore.setState({
+        transfers: remaining,
+        activeCount: Object.values(remaining).filter(
+          (transfer) => transfer.kind !== 'file' && transfer.status === 'in_progress',
+        ).length,
+      });
+      if (this.quotaToastTimer) clearTimeout(this.quotaToastTimer);
+      this.quotaToastTimer = null;
+      this.quotaFailureCount = 0;
+      this.isProcessing = false;
+      if (!external) this.persistQueue();
+    });
+    subscribeServerSwitch(() => {
+      if (this.isReady() && isTauriAppPlatform()) void this.processQueue();
+    });
+  }
+
+  private isReadestJob(transfer: TransferItem): boolean {
+    if (transfer.kind === 'file') return false;
+    if (transfer.kind === 'replica' || transfer.type !== 'download') return true;
+    if (transfer.provider) return transfer.provider === 'readest';
+    const book = this.getLibrary?.().find(({ hash }) => hash === transfer.bookHash);
+    return (
+      book?.format !== 'ABS' &&
+      !getEnabledFileSyncBackends(useSettingsStore.getState().settings).length
+    );
+  }
+
+  private readestServerId() {
+    return isTauriAppPlatform() ? getServerGeneration().authStorageId : undefined;
+  }
 
   /**
    * Settings hydrate asynchronously at app start (`settings` begins as
@@ -202,7 +251,14 @@ class TransferManager {
       return existing.id;
     }
 
-    const transferId = store.addTransfer(book.hash, book.title, 'upload', priority);
+    const transferId = store.addTransfer(
+      book.hash,
+      book.title,
+      'upload',
+      priority,
+      false,
+      this.readestServerId(),
+    );
     this.persistQueue();
     this.processQueue();
     return transferId;
@@ -224,7 +280,14 @@ class TransferManager {
       return existing.id;
     }
 
-    const transferId = store.addTransfer(book.hash, book.title, 'download', priority, isBackground);
+    const transferId = store.addTransfer(
+      book.hash,
+      book.title,
+      'download',
+      priority,
+      isBackground,
+      this.readestServerId(),
+    );
     this.persistQueue();
     this.processQueue();
     return transferId;
@@ -268,7 +331,14 @@ class TransferManager {
       return existing.id;
     }
 
-    const transferId = store.addTransfer(book.hash, book.title, 'delete', priority, isBackground);
+    const transferId = store.addTransfer(
+      book.hash,
+      book.title,
+      'delete',
+      priority,
+      isBackground,
+      this.readestServerId(),
+    );
     this.persistQueue();
     this.processQueue();
     return transferId;
@@ -304,6 +374,7 @@ class TransferManager {
       files,
       base,
       reincarnation: opts.reincarnation,
+      readestServerId: this.readestServerId(),
     });
     this.persistQueue();
     this.processQueue();
@@ -336,6 +407,7 @@ class TransferManager {
       isBackground: opts.isBackground ?? true,
       files,
       base,
+      readestServerId: this.readestServerId(),
     });
     this.persistQueue();
     this.processQueue();
@@ -362,6 +434,7 @@ class TransferManager {
       // Background by default — see the note on queueReplicaDownload.
       isBackground: opts.isBackground ?? true,
       files: filenames.map((logical) => ({ logical, lfp: '', byteSize: 0 })),
+      readestServerId: this.readestServerId(),
     });
     this.persistQueue();
     this.processQueue();
@@ -431,12 +504,13 @@ class TransferManager {
   private async processQueue(): Promise<void> {
     if (this.isProcessing) return;
 
+    const generation = getServerGeneration();
     this.isProcessing = true;
 
     try {
       await this._processQueueInternal();
     } finally {
-      this.isProcessing = false;
+      if (!isTauriAppPlatform() || generation === getServerGeneration()) this.isProcessing = false;
     }
   }
 
@@ -482,6 +556,17 @@ class TransferManager {
 
     const _ = this._!;
     const store = useTransferStore.getState();
+    const generation = getServerGeneration();
+    const readestOnly = this.isReadestJob(transfer);
+    const readestIsCurrent = () =>
+      !isTauriAppPlatform() ||
+      ((transfer.readestServerId ?? null) === generation.authStorageId &&
+        isServerGenerationCurrent(generation));
+    if (readestOnly && !readestIsCurrent()) {
+      store.removeTransfer(transfer.id);
+      if (isServerGenerationCurrent(generation)) this.persistQueue();
+      return;
+    }
     const abortController = new AbortController();
     this.abortControllers.set(transfer.id, abortController);
 
@@ -502,18 +587,23 @@ class TransferManager {
     }, PROGRESS_THROTTLE_MS);
 
     const progressHandler = (progress: ProgressPayload) => {
-      if (abortController.signal.aborted) return;
+      if (abortController.signal.aborted || (readestOnly && !readestIsCurrent())) return;
       progressThrottle.push(progress);
     };
 
     try {
       if (transfer.kind === 'replica') {
-        await this.executeReplicaTransfer(transfer, progressHandler, abortController);
+        await this.executeReplicaTransfer(transfer, progressHandler, readestIsCurrent);
       } else {
-        await this.executeBookTransfer(transfer, progressHandler, abortController);
+        await this.executeBookTransfer(
+          transfer,
+          progressHandler,
+          abortController,
+          readestIsCurrent,
+        );
       }
       // A transfer that cannot stop mid-flight must not report success once cancelled.
-      if (abortController.signal.aborted) return;
+      if (abortController.signal.aborted || (readestOnly && !readestIsCurrent())) return;
 
       // Land the final progress value that the throttle may still be holding.
       progressThrottle.flush();
@@ -530,7 +620,7 @@ class TransferManager {
         });
       }
     } catch (error) {
-      if (abortController.signal.aborted) {
+      if (abortController.signal.aborted || (readestOnly && !readestIsCurrent())) {
         // Already cancelled, don't update status
         return;
       }
@@ -595,7 +685,7 @@ class TransferManager {
 
       const currentStore = useTransferStore.getState();
       currentStore.setActiveCount(Math.max(0, currentStore.getActiveTransfers().length));
-      this.persistQueue();
+      if (currentStore.transfers[transfer.id]) this.persistQueue();
 
       // Continue processing
       setTimeout(() => this.processQueue(), 100);
@@ -664,6 +754,7 @@ class TransferManager {
     transfer: TransferItem,
     progressHandler: (p: ProgressPayload) => void,
     abortController: AbortController,
+    readestIsCurrent: () => boolean,
   ): Promise<void> {
     const _ = this._!;
     const library = this.getLibrary!();
@@ -684,6 +775,7 @@ class TransferManager {
 
     if (transfer.type === 'upload') {
       await this.appService!.uploadBook(book, progressHandler);
+      if (!readestIsCurrent()) return;
       book.uploadedAt = Date.now();
       await this.updateBook!(book);
     } else if (transfer.type === 'download') {
@@ -699,16 +791,25 @@ class TransferManager {
         );
       }
       if (!downloaded) {
+        if (!readestIsCurrent()) {
+          abortController.abort();
+          useTransferStore
+            .getState()
+            .setTransferStatus(transfer.id, 'cancelled', undefined, 'policy');
+          return;
+        }
         if (!isReadestCloudStorageActive(settings)) {
           throw new Error(_('Failed to download book: {{title}}', { title: book.title }));
         }
         useTransferStore.getState().setTransferProvider(transfer.id, 'readest');
         await this.appService!.downloadBook(book, false, false, progressHandler);
+        if (!readestIsCurrent()) return;
       }
       book.downloadedAt = Date.now();
       await this.updateBook!(book);
     } else if (transfer.type === 'delete') {
       await this.appService!.deleteBook(book, 'cloud');
+      if (!readestIsCurrent()) return;
       await this.updateBook!(book);
     }
   }
@@ -716,7 +817,7 @@ class TransferManager {
   private async executeReplicaTransfer(
     transfer: TransferItem,
     progressHandler: (p: ProgressPayload) => void,
-    _abortController: AbortController,
+    readestIsCurrent: () => boolean,
   ): Promise<void> {
     const kind = transfer.replicaKind!;
     const replicaId = transfer.replicaId!;
@@ -728,6 +829,7 @@ class TransferManager {
         replicaId,
         files.map((f) => f.logical),
       );
+      if (!readestIsCurrent()) return;
       eventDispatcher.dispatch('replica-transfer-complete', {
         kind,
         replicaId,
@@ -758,6 +860,7 @@ class TransferManager {
     if (transfer.type === 'upload') {
       const base = transfer.replicaBase!;
       for (const file of files) {
+        if (!readestIsCurrent()) return;
         await this.appService!.uploadReplicaFile(
           kind,
           replicaId,
@@ -768,6 +871,7 @@ class TransferManager {
         );
         bytesAlreadyDone += file.byteSize;
       }
+      if (!readestIsCurrent()) return;
       eventDispatcher.dispatch('replica-transfer-complete', {
         kind,
         replicaId,
@@ -781,6 +885,7 @@ class TransferManager {
     if (transfer.type === 'download') {
       const base = transfer.replicaBase!;
       for (const file of files) {
+        if (!readestIsCurrent()) return;
         await this.appService!.downloadReplicaFile(
           kind,
           replicaId,
@@ -791,6 +896,7 @@ class TransferManager {
         );
         bytesAlreadyDone += file.byteSize;
       }
+      if (!readestIsCurrent()) return;
       eventDispatcher.dispatch('replica-transfer-complete', {
         kind,
         replicaId,
@@ -814,7 +920,16 @@ class TransferManager {
       // Restore all transfers using the store's restore method
       // This preserves the original IDs and handles in_progress -> pending conversion
       const current = store.transfers;
-      store.restoreTransfers(data.transfers, data.isQueuePaused);
+      const transfers = isTauriAppPlatform()
+        ? Object.fromEntries(
+            Object.entries(data.transfers).filter(
+              ([, transfer]) =>
+                !this.isReadestJob({ ...transfer, kind: transfer.kind ?? 'book' }) ||
+                (transfer.readestServerId ?? null) === this.readestServerId(),
+            ),
+          )
+        : data.transfers;
+      store.restoreTransfers(transfers, data.isQueuePaused);
       useTransferStore.setState((state) => ({ transfers: { ...state.transfers, ...current } }));
     } catch (error) {
       console.error('Failed to load transfer queue:', error);

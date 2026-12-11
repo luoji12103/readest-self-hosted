@@ -1,8 +1,13 @@
+import {
+  getServerGeneration,
+  subscribeBeforeServerSwitch,
+  subscribeServerSwitch,
+} from '@/services/customServerConfig';
 import { getAPIBaseUrl } from '@/services/environment';
 import { isSyncCategoryEnabled } from '@/services/sync/syncCategories';
 import { useVocabularyStore } from '@/store/vocabularyStore';
 import { getAccessToken, getUserID } from '@/utils/access';
-import { fetchWithTimeout } from '@/utils/fetch';
+import { fetchWithSession } from '@/utils/fetch';
 import { MAX_PULL_ROWS, MAX_PUSH_ROWS, entryToRow, rowToEntry, type VocabularyRow } from './wire';
 
 // Client side of /api/sync/vocabulary (#789): push dirty entries, then pull
@@ -34,6 +39,7 @@ export interface VocabularySyncDeps {
 }
 
 export const pullVocabulary = async (deps: VocabularySyncDeps): Promise<void> => {
+  const { signal } = getServerGeneration();
   const pageSize = deps.pageSize ?? MAX_PULL_ROWS;
   // A cursor only means something next to the words it was pulled into: with
   // a missing or unreadable data file, start over.
@@ -45,6 +51,7 @@ export const pullVocabulary = async (deps: VocabularySyncDeps): Promise<void> =>
       : null;
   for (;;) {
     const rows = await deps.pull(since, pageSize);
+    if (signal.aborted) return;
     if (!rows.length) break;
     useVocabularyStore.getState().applyRemote(rows.map(rowToEntry));
     const last = rows[rows.length - 1]!;
@@ -52,6 +59,7 @@ export const pullVocabulary = async (deps: VocabularySyncDeps): Promise<void> =>
     // Advance only after the page is applied and saved, so an interrupted pull
     // (or the app quitting before the delayed save) resumes from it.
     await useVocabularyStore.getState().flush();
+    if (signal.aborted) return;
     // Compare as times: Postgres hands back `+00:00` where the client writes `Z`.
     if (!saved || saved.userId !== deps.userId || Date.parse(since.ts) >= Date.parse(saved.ts)) {
       deps.setCursor({ userId: deps.userId, ...since });
@@ -64,11 +72,13 @@ export const pullVocabulary = async (deps: VocabularySyncDeps): Promise<void> =>
 
 export const pushVocabulary = async (deps: VocabularySyncDeps): Promise<void> => {
   // Half the server cap keeps a batch of full rows under the request body limit.
+  const { signal } = getServerGeneration();
   const chunk = deps.pushChunk ?? MAX_PUSH_ROWS / 2;
   const dirty = Object.values(useVocabularyStore.getState().entries).filter((e) => e.dirty);
   for (let i = 0; i < dirty.length; i += chunk) {
     const batch = dirty.slice(i, i + chunk);
     const { rows } = await deps.push(batch.map(entryToRow));
+    if (signal.aborted) return;
     const store = useVocabularyStore.getState();
     // Clear dirty first (only on entries unchanged since the snapshot), then
     // fold in the server's merge so it can't re-mark them. Rows the server
@@ -79,14 +89,11 @@ export const pushVocabulary = async (deps: VocabularySyncDeps): Promise<void> =>
 };
 
 const request = async <T>(url: string, init: RequestInit = {}): Promise<T> => {
-  const token = await getAccessToken();
-  if (!token) throw new Error('Not authenticated');
-  const res = await fetchWithTimeout(
+  const res = await fetchWithSession(
     url,
     {
       ...init,
       headers: {
-        Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json',
         ...init.headers,
       },
@@ -146,15 +153,19 @@ let inFlight: Promise<void> | null = null;
 let rerun = false;
 
 const syncOnce = async (makeDeps: () => Promise<VocabularySyncDeps | null>) => {
+  const { signal } = getServerGeneration();
   try {
     if (!isSyncCategoryEnabled('vocabulary')) return;
     const deps = await makeDeps();
-    if (!deps) return;
+    if (!deps || signal.aborted) return;
     // A failed push must not stop this device from receiving other devices' words.
-    await pushVocabulary(deps).catch((err) => console.warn('[vocabulary] push failed', err));
+    await pushVocabulary(deps).catch((err) => {
+      if (!signal.aborted) console.warn('[vocabulary] push failed', err);
+    });
+    if (signal.aborted) return;
     await pullVocabulary(deps);
   } catch (err) {
-    console.warn('[vocabulary] sync failed', err);
+    if (!signal.aborted) console.warn('[vocabulary] sync failed', err);
   }
 };
 
@@ -166,21 +177,35 @@ export const syncVocabulary = (
     rerun = true;
     return inFlight;
   }
+  const { signal } = getServerGeneration();
   inFlight = (async () => {
     try {
       do {
         rerun = false;
         await syncOnce(makeDeps);
-      } while (rerun);
+      } while (rerun && !signal.aborted);
     } finally {
-      inFlight = null;
+      if (!signal.aborted) inFlight = null;
     }
   })();
   return inFlight;
 };
 
 let pushTimer: ReturnType<typeof setTimeout> | null = null;
-let subscribed = false;
+let unsubscribe: (() => void) | undefined;
+let started = false;
+subscribeBeforeServerSwitch(({ external }) => {
+  unsubscribe?.();
+  unsubscribe = undefined;
+  if (pushTimer) clearTimeout(pushTimer);
+  pushTimer = null;
+  inFlight = null;
+  rerun = false;
+  if (!external) localStorage.removeItem(CURSOR_KEY);
+});
+subscribeServerSwitch(() => {
+  if (started) initVocabularySync();
+});
 
 /**
  * Start syncing for this app session: one sync now, then a debounced sync
@@ -188,9 +213,9 @@ let subscribed = false;
  */
 export const initVocabularySync = (): void => {
   void syncVocabulary();
-  if (subscribed) return;
-  subscribed = true;
-  useVocabularyStore.subscribe((state, prev) => {
+  if (unsubscribe) return;
+  started = true;
+  unsubscribe = useVocabularyStore.subscribe((state, prev) => {
     if (state.version === prev.version) return;
     if (!Object.values(state.entries).some((e) => e.dirty)) return;
     if (pushTimer) clearTimeout(pushTimer);

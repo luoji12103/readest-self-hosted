@@ -160,3 +160,31 @@ describe('createPassphraseStore + upgradeToKeychainIfAvailable', () => {
     expect(upgraded).toBeInstanceOf(EphemeralPassphraseStore);
   });
 });
+
+// A native keychain write can finish after the switch which cleared its slot.
+test('ignores a late keychain value belonging to the previous server', async () => {
+  const { saveCustomServerConfig, setCustomServerConfigStorageAdapter } = await import(
+    '@/services/customServerConfig'
+  );
+  const config = (url: string) => ({ serverBaseUrl: url, apiBaseUrl: url, fetchedAt: 1 });
+  const store = new TauriPassphraseStore();
+  const put = async (phrase: string) => {
+    invokeMock.mockResolvedValueOnce({ success: true });
+    await store.set(phrase);
+    return (invokeMock.mock.lastCall?.[1] as { payload: { passphrase: string } }).payload
+      .passphrase;
+  };
+  try {
+    saveCustomServerConfig(config('https://a.example.test'));
+    const oldValue = await put('passphrase A');
+    saveCustomServerConfig(config('https://b.example.test'));
+    invokeMock.mockResolvedValueOnce({ passphrase: oldValue });
+    expect(await store.get()).toBeNull();
+    const newValue = await put('passphrase B');
+    invokeMock.mockResolvedValueOnce({ passphrase: newValue });
+    expect(await store.get()).toBe('passphrase B');
+  } finally {
+    localStorage.clear();
+    setCustomServerConfigStorageAdapter(null);
+  }
+});

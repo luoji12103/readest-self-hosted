@@ -759,6 +759,7 @@ export interface BookConfig {
   lastSyncedAtNotes?: number;
   lastPushedAtConfig?: number;
   lastPushedAtNotes?: number;
+  cloudSyncServerId?: string | undefined;
   foliateImportedAt?: number;
 
   updatedAt: number;

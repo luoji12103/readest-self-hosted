@@ -5,6 +5,7 @@ import { getAccessToken } from '@/utils/access';
 import type { AppService, BaseDir } from '@/types/system';
 import type { ReplicaTransferFile } from '@/store/transferStore';
 import type { ClosableFile } from '@/utils/file';
+import { getServerGeneration, isServerGenerationCurrent } from '@/services/runtimeConfig';
 
 /**
  * Open the file just to read its `.size` (Tauri streams metadata; the
@@ -77,8 +78,9 @@ export const queueReplicaBinaryUpload = async <T extends ReplicaBinaryRecord>(
   record: T,
   appService: AppService,
 ): Promise<string | null> => {
+  const generation = getServerGeneration();
   const binary = await getTransferableBinary<T>(kind, record);
-  if (!binary) return null;
+  if (!binary || !isServerGenerationCurrent(generation)) return null;
   const base = binary.localBaseDir;
 
   const enumerated = binary.enumerateFiles(record);
@@ -91,6 +93,7 @@ export const queueReplicaBinaryUpload = async <T extends ReplicaBinaryRecord>(
       byteSize: f.byteSize > 0 ? f.byteSize : await resolveByteSize(appService, f.lfp, base),
     })),
   );
+  if (!isServerGenerationCurrent(generation)) return null;
 
   return transferManager.queueReplicaUpload(kind, record.contentId!, record.name, files, base, {
     reincarnation: record.reincarnation,
@@ -106,8 +109,9 @@ export const queueReplicaBinaryDownload = async <T extends ReplicaBinaryRecord>(
   kind: string,
   record: T,
 ): Promise<string | null> => {
+  const generation = getServerGeneration();
   const binary = await getTransferableBinary<T>(kind, record);
-  if (!binary) return null;
+  if (!binary || !isServerGenerationCurrent(generation)) return null;
   return transferManager.queueReplicaDownload(
     kind,
     record.contentId!,
@@ -126,8 +130,9 @@ export const queueReplicaBinaryDelete = async <T extends ReplicaBinaryRecord>(
   kind: string,
   record: T,
 ): Promise<string | null> => {
+  const generation = getServerGeneration();
   const binary = await getTransferableBinary<T>(kind, record);
-  if (!binary) return null;
+  if (!binary || !isServerGenerationCurrent(generation)) return null;
   const filenames = binary.enumerateFiles(record).map((f) => f.logical);
   return transferManager.queueReplicaDelete(kind, record.contentId!, record.name, filenames);
 };

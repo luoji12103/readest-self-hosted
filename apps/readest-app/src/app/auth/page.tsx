@@ -7,20 +7,33 @@ import { IoArrowBack } from 'react-icons/io5';
 import { MdDns } from 'react-icons/md';
 
 import { useAuth } from '@/context/AuthContext';
-import { supabase } from '@/utils/supabase';
+import { getSupabaseClient } from '@/utils/supabase';
 import { useEnv } from '@/context/EnvContext';
 import { useTheme } from '@/hooks/useTheme';
 import { useThemeStore } from '@/store/themeStore';
 import { useSettingsStore } from '@/store/settingsStore';
 import { useEnsureSettingsLoaded } from '@/hooks/useEnsureSettingsLoaded';
+import { useServerGeneration } from '@/hooks/useServerGeneration';
 import { useTranslation } from '@/hooks/useTranslation';
 import { useTrafficLightStore } from '@/store/trafficLightStore';
 import { getBaseUrl, isTauriAppPlatform } from '@/services/environment';
+import { getAppAuthStorageKey } from '@/services/appAuthStorage';
+import {
+  getServerGeneration,
+  isServerGenerationCurrent,
+  subscribeBeforeServerSwitch,
+  subscribeServerSwitch,
+} from '@/services/customServerConfig';
 import { onOpenUrl } from '@tauri-apps/plugin-deep-link';
 import { start, cancel, onUrl, onInvalidUrl } from '@fabianlars/tauri-plugin-oauth';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { invoke } from '@tauri-apps/api/core';
-import { handleAuthCallback, parseOAuthCallbackUrl } from '@/helpers/auth';
+import {
+  bindAuthRedirect,
+  handleAuthCallback,
+  isAuthRedirectForGeneration,
+  parseOAuthCallbackUrl,
+} from '@/helpers/auth';
 import { getUserProfilePlan } from '@/utils/access';
 import { getHorizontalInsetStyle } from '@/utils/insets';
 import { getAppleIdAuth, Scope } from './utils/appleIdAuth';
@@ -43,6 +56,11 @@ export default function AuthPage() {
   const _ = useTranslation();
   const router = useRouter();
   const { login } = useAuth();
+  const loginRef = useRef(login);
+  useEffect(() => {
+    loginRef.current = login;
+  }, [login]);
+  const generation = useServerGeneration();
   const { envConfig, appService } = useEnv();
   const { safeAreaInsets, isRoundedWindow, isIPhoneDuo } = useThemeStore();
   const { isTrafficLightVisible } = useTrafficLightStore();
@@ -50,7 +68,6 @@ export default function AuthPage() {
   const [port, setPort] = useState<number | null>(null);
   const [isMounted, setIsMounted] = useState(false);
   const [serverSettingsOpen, setServerSettingsOpen] = useState(false);
-  const isOAuthServerRunning = useRef(false);
   const useCustomeOAuth = useRef(false);
 
   const headerRef = useRef<HTMLDivElement>(null);
@@ -68,15 +85,14 @@ export default function AuthPage() {
       !useCustomeOAuth.current &&
       (process.env.NODE_ENV === 'production' || appService?.isMobileApp || USE_APPLE_SIGN_IN)
     ) {
-      if (appService?.isMobileApp) {
-        return isOAuth ? DEEPLINK_CALLBACK : getWebAuthCallback();
-      }
-      return DEEPLINK_CALLBACK;
+      const redirect =
+        appService?.isMobileApp && !isOAuth ? getWebAuthCallback() : DEEPLINK_CALLBACK;
+      return bindAuthRedirect(redirect, generation);
     }
     // For development env on Desktop, use a custom OAuth callback server
     // it's possible to register a custom URL scheme for the app
     // but this is not supported by macOS, so we use a local server instead
-    return `http://localhost:${port}`;
+    return bindAuthRedirect(`http://localhost:${port}`, generation);
   };
 
   const getWebRedirectTo = () => {
@@ -86,17 +102,16 @@ export default function AuthPage() {
   };
 
   const tauriSignInApple = async () => {
-    if (!supabase) {
-      throw new Error('No backend connected');
-    }
-    supabase.auth.signOut();
+    if (!isServerGenerationCurrent(generation)) return;
+    const auth = getSupabaseClient().auth;
+    void auth.signOut();
     const request = {
       scope: ['fullName', 'email'] as Scope[],
     };
     if (appService?.isIOSApp || USE_APPLE_SIGN_IN) {
       const appleAuthResponse = await getAppleIdAuth(request);
-      if (appleAuthResponse.identityToken) {
-        const { error } = await supabase.auth.signInWithIdToken({
+      if (appleAuthResponse.identityToken && isServerGenerationCurrent(generation)) {
+        const { error } = await auth.signInWithIdToken({
           provider: 'apple',
           token: appleAuthResponse.identityToken,
         });
@@ -110,12 +125,11 @@ export default function AuthPage() {
   };
 
   const tauriSignIn = async (provider: OAuthProvider) => {
-    if (!supabase) {
-      throw new Error('No backend connected');
-    }
-    supabase.auth.signOut();
+    if (!isServerGenerationCurrent(generation)) return;
+    const auth = getSupabaseClient().auth;
+    void auth.signOut();
     const redirectTo = getTauriRedirectTo(true);
-    const { data, error } = await supabase.auth.signInWithOAuth({
+    const { data, error } = await auth.signInWithOAuth({
       provider,
       options: {
         skipBrowserRedirect: true,
@@ -123,6 +137,7 @@ export default function AuthPage() {
       },
     });
 
+    if (!isServerGenerationCurrent(generation)) return;
     if (error) {
       console.error('Authentication error:', error);
       return;
@@ -132,12 +147,12 @@ export default function AuthPage() {
     if (appService?.isIOSApp || appService?.isMacOSApp) {
       const res = await authWithSafari({ authUrl: data.url });
       if (res) {
-        handleOAuthUrl(res.redirectUrl);
+        handleOAuthUrl(res.redirectUrl, generation);
       }
     } else if (appService?.isAndroidApp) {
       const res = await authWithCustomTab({ authUrl: data.url, callbackUrl: redirectTo });
       if (res) {
-        handleOAuthUrl(res.redirectUrl);
+        handleOAuthUrl(res.redirectUrl, generation);
       }
     } else {
       await openUrl(data.url);
@@ -152,10 +167,7 @@ export default function AuthPage() {
   };
 
   const webProviderSignIn = async (provider: OAuthProvider) => {
-    if (!supabase) {
-      throw new Error('No backend connected');
-    }
-    const { error } = await supabase.auth.signInWithOAuth({
+    const { error } = await getSupabaseClient().auth.signInWithOAuth({
       provider,
       options: { redirectTo: getWebRedirectTo() },
     });
@@ -164,12 +176,25 @@ export default function AuthPage() {
     }
   };
 
-  const handleOAuthUrl = async (url: string) => {
+  const handleOAuthUrl = (url: string, callbackGeneration = getServerGeneration()) => {
+    if (
+      !isServerGenerationCurrent(callbackGeneration) ||
+      !isAuthRedirectForGeneration(url, callbackGeneration)
+    )
+      return;
+    const applyLogin: typeof login = (...args) => loginRef.current(...args);
     const { accessToken, refreshToken, type, next, error, errorCode, errorDescription } =
       parseOAuthCallbackUrl(url);
     if (error) {
       console.error('OAuth callback error:', error, errorCode, errorDescription);
-      handleAuthCallback({ error, errorCode, errorDescription, login, navigate: router.push });
+      handleAuthCallback({
+        error,
+        errorCode,
+        errorDescription,
+        login: applyLogin,
+        navigate: router.push,
+        generation: callbackGeneration,
+      });
       return;
     }
     if (accessToken) {
@@ -182,54 +207,10 @@ export default function AuthPage() {
         refreshToken,
         type,
         next: nextPath,
-        login,
+        login: applyLogin,
         navigate: router.push,
+        generation: callbackGeneration,
       });
-    }
-  };
-
-  const startTauriOAuth = async () => {
-    try {
-      if (
-        !useCustomeOAuth.current &&
-        (process.env.NODE_ENV === 'production' || appService?.isMobileApp || USE_APPLE_SIGN_IN)
-      ) {
-        const { getCurrentWindow } = await import('@tauri-apps/api/window');
-        const currentWindow = getCurrentWindow();
-        currentWindow.listen('single-instance', ({ payload }) => {
-          const { args } = payload as SingleInstancePayload;
-          if (args?.[1]) {
-            handleOAuthUrl(args[1]);
-          }
-        });
-        await onOpenUrl((urls) => {
-          urls.forEach((url) => {
-            handleOAuthUrl(url);
-          });
-        });
-      } else {
-        const port = await start();
-        setPort(port);
-        console.log(`OAuth server started on port ${port}`);
-
-        await onUrl(handleOAuthUrl);
-        await onInvalidUrl((url) => {
-          console.log('Received invalid OAuth URL:', url);
-        });
-      }
-    } catch (error) {
-      console.error('Error starting OAuth server:', error);
-    }
-  };
-
-  const stopTauriOAuth = async () => {
-    try {
-      if (port) {
-        await cancel(port);
-        console.log('OAuth server stopped');
-      }
-    } catch (error) {
-      console.error('Error stopping OAuth server:', error);
     }
   };
 
@@ -260,40 +241,84 @@ export default function AuthPage() {
 
   useEffect(() => {
     if (!isTauriAppPlatform()) return;
-    if (isOAuthServerRunning.current) return;
-    isOAuthServerRunning.current = true;
+    let active = true;
+    const cleanup: (() => void)[] = [];
+    const retain = (unlisten: () => void) => {
+      if (active) cleanup.push(unlisten);
+      else unlisten();
+    };
+    const handleUrl = (url: string) => {
+      if (active) handleOAuthUrl(url);
+    };
 
-    invoke('get_environment_variable', { name: 'USE_CUSTOM_OAUTH' }).then((value) => {
-      if (value === 'true') {
-        useCustomeOAuth.current = true;
+    void (async () => {
+      useCustomeOAuth.current =
+        (await invoke('get_environment_variable', { name: 'USE_CUSTOM_OAUTH' })) === 'true';
+      if (!active) return;
+      if (
+        !useCustomeOAuth.current &&
+        (process.env.NODE_ENV === 'production' || appService?.isMobileApp || USE_APPLE_SIGN_IN)
+      ) {
+        const { getCurrentWindow } = await import('@tauri-apps/api/window');
+        if (!active) return;
+        retain(
+          await getCurrentWindow().listen<SingleInstancePayload>(
+            'single-instance',
+            ({ payload }) => {
+              if (payload.args?.[1]) handleUrl(payload.args[1]);
+            },
+          ),
+        );
+        retain(await onOpenUrl((urls) => urls.forEach(handleUrl)));
+      } else {
+        const callbackPort = await start();
+        retain(() => {
+          void cancel(callbackPort).catch((error: unknown) =>
+            console.error('Error stopping OAuth server:', error),
+          );
+        });
+        if (!active) return;
+        setPort(callbackPort);
+        retain(await onUrl(handleUrl));
+        retain(await onInvalidUrl((url) => console.log('Received invalid OAuth URL:', url)));
       }
-    });
-
-    startTauriOAuth();
+    })().catch((error: unknown) => console.error('Error starting OAuth server:', error));
     return () => {
-      isOAuthServerRunning.current = false;
-      stopTauriOAuth();
+      active = false;
+      cleanup.forEach((dispose) => dispose());
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
-    const { data: subscription } = supabase.auth.onAuthStateChange((_event, session) => {
-      if (session?.access_token && session.user) {
-        login(session.access_token, session.user);
-        const redirectTo = new URLSearchParams(window.location.search).get('redirect');
-        const lastRedirectAtKey = 'lastRedirectAt';
-        const lastRedirectAt = parseInt(localStorage.getItem(lastRedirectAtKey) || '0', 10);
-        const now = Date.now();
-        localStorage.setItem(lastRedirectAtKey, now.toString());
-        if (now - lastRedirectAt > 3000) {
-          router.push(redirectTo ?? '/library');
+    let unsubscribe: (() => void) | undefined;
+    const unbind = () => unsubscribe?.();
+    const bind = () => {
+      const boundGeneration = getServerGeneration();
+      const {
+        data: { subscription },
+      } = getSupabaseClient().auth.onAuthStateChange((_event, session) => {
+        if (isServerGenerationCurrent(boundGeneration) && session?.access_token && session.user) {
+          loginRef.current(session.access_token, session.user);
+          const redirectTo = new URLSearchParams(window.location.search).get('redirect');
+          const lastRedirectAtKey = getAppAuthStorageKey('lastRedirectAt', boundGeneration);
+          const lastRedirectAt = parseInt(localStorage.getItem(lastRedirectAtKey) || '0', 10);
+          const now = Date.now();
+          localStorage.setItem(lastRedirectAtKey, now.toString());
+          if (now - lastRedirectAt > 3000) {
+            router.push(redirectTo ?? '/library');
+          }
         }
-      }
-    });
-
+      });
+      unsubscribe = () => subscription.unsubscribe();
+    };
+    const stopBeforeSwitch = subscribeBeforeServerSwitch(unbind);
+    const stopAfterSwitch = subscribeServerSwitch(bind);
+    bind();
     return () => {
-      subscription?.subscription.unsubscribe();
+      unbind();
+      stopBeforeSwitch();
+      stopAfterSwitch();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [router]);
@@ -369,7 +394,8 @@ export default function AuthPage() {
           )}
         >
           <AuthPanel
-            supabaseClient={supabase}
+            key={generation.authStorageId ?? 'default'}
+            supabaseClient={getSupabaseClient()}
             magicLink={true}
             redirectTo={getTauriRedirectTo(false)}
             onProviderSignIn={tauriProviderSignIn}
@@ -403,7 +429,7 @@ export default function AuthPage() {
         <IoArrowBack className='text-base-content' />
       </button>
       <AuthPanel
-        supabaseClient={supabase}
+        supabaseClient={getSupabaseClient()}
         magicLink={true}
         redirectTo={getWebRedirectTo()}
         onProviderSignIn={webProviderSignIn}

@@ -1,6 +1,11 @@
 import type { AppService } from '@/types/system';
 import type { Hlc } from '@/types/replica';
 import type { CursorStore } from './replicaSyncManager';
+import {
+  getServerGeneration,
+  isServerGenerationCurrent,
+  type ServerGeneration,
+} from '@/services/runtimeConfig';
 
 export interface SettingsCursorStoreOpts {
   /** Debounce window for the load-merge-save flush. Defaults to 1s. */
@@ -31,10 +36,24 @@ export const createSettingsCursorStore = (
   const clearTimeoutFn = opts.clearTimeoutFn ?? clearTimeout;
   const debounceMs = opts.debounceMs ?? 1000;
   let pending: ReturnType<typeof setTimeout> | null = null;
+  let cacheGeneration = getServerGeneration();
+
+  const currentCacheGeneration = () => {
+    const generation = getServerGeneration();
+    if (cacheGeneration !== generation) {
+      cache.clear();
+      if (pending !== null) clearTimeoutFn(pending);
+      pending = null;
+      cacheGeneration = generation;
+    }
+    return generation;
+  };
 
   void (async () => {
+    const generation = cacheGeneration;
     try {
       const settings = await appService.loadSettings();
+      if (!isServerGenerationCurrent(generation)) return;
       for (const [k, v] of Object.entries(settings.lastSyncedAtReplicas ?? {})) {
         cache.set(k, v as Hlc);
       }
@@ -43,9 +62,11 @@ export const createSettingsCursorStore = (
     }
   })();
 
-  const flush = async () => {
+  const flush = async (generation: ServerGeneration) => {
+    if (!isServerGenerationCurrent(generation)) return;
     try {
       const settings = await appService.loadSettings();
+      if (!isServerGenerationCurrent(generation)) return;
       settings.lastSyncedAtReplicas = Object.fromEntries(cache);
       await appService.saveSettings(settings);
     } catch (err) {
@@ -53,19 +74,23 @@ export const createSettingsCursorStore = (
     }
   };
 
-  const scheduleFlush = () => {
+  const scheduleFlush = (generation: ServerGeneration) => {
     if (pending !== null) clearTimeoutFn(pending);
     pending = setTimeoutFn(() => {
       pending = null;
-      void flush();
+      void flush(generation);
     }, debounceMs);
   };
 
   return {
-    get: (kind) => cache.get(kind) ?? null,
+    get: (kind) => {
+      currentCacheGeneration();
+      return cache.get(kind) ?? null;
+    },
     set: (kind, hlc) => {
+      const generation = currentCacheGeneration();
       cache.set(kind, hlc);
-      scheduleFlush();
+      scheduleFlush(generation);
     },
   };
 };

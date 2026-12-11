@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { HlcGenerator, hlcPack } from '@/libs/crdt';
 import { SyncError } from '@/libs/errors';
+import { clearCustomServerConfig, saveCustomServerConfig } from '@/services/customServerConfig';
 import {
   ReplicaSyncManager,
   type ReplicaSyncManagerOpts,
@@ -61,6 +62,34 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+test('does not advance the replica cursor using a reply from the old server', async () => {
+  vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
+  try {
+    const { manager, client, cursors } = makeManager();
+    let resolvePull: (rows: ReplicaRow[]) => void = () => {};
+    client.pull.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePull = resolve;
+        }),
+    );
+    const pulled = manager.pull('dictionary');
+    await saveCustomServerConfig({
+      serverBaseUrl: 'https://new.example.test',
+      apiBaseUrl: 'https://new.example.test',
+      supabaseUrl: 'https://auth.new.example.test',
+      supabaseAnonKey: 'anon-key',
+      fetchedAt: 1,
+    });
+    resolvePull([makeRow('old-dictionary')]);
+    expect(await pulled).toEqual([]);
+    expect(cursors.get('dictionary')).toBeUndefined();
+  } finally {
+    await clearCustomServerConfig();
+    vi.unstubAllEnvs();
+  }
 });
 
 describe('ReplicaSyncManager.markDirty + flush', () => {

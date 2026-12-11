@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { act, cleanup, renderHook } from '@testing-library/react';
 import type { SystemSettings } from '@/types/settings';
+import { saveCustomServerConfig } from '@/services/customServerConfig';
 
 /**
  * Issue #4780 — "WebDAV integration doesn't connect persistently".
@@ -114,6 +115,8 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  localStorage.clear();
+  vi.unstubAllEnvs();
 });
 
 describe('useSync pull persistence (issue #4780)', () => {
@@ -164,5 +167,39 @@ describe('useSync pull persistence (issue #4780)', () => {
     // pre-connect snapshot — otherwise the WebDAV connection is wiped on disk
     // and reads back as "Not connected" after a restart.
     expect(lastSaved.webdav.enabled).toBe(true);
+  });
+
+  test('does not apply a late cloud pull or advance its cursor after switching servers', async () => {
+    vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
+    let resolvePull: (value: unknown) => void = () => {};
+    syncClientMock.pullChanges.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolvePull = resolve;
+        }),
+    );
+    const { result } = renderHook(() => useSync());
+    const oldPull = result.current.pullChanges;
+    const updateCursor = vi.fn();
+    let pullDone!: Promise<unknown>;
+    await act(async () => {
+      pullDone = oldPull('books', 0, updateCursor, vi.fn());
+      await saveCustomServerConfig({
+        serverBaseUrl: 'https://new.example.test',
+        apiBaseUrl: 'https://new.example.test',
+        supabaseUrl: 'https://auth.new.example.test',
+        supabaseAnonKey: 'anon-key',
+        fetchedAt: 1,
+      });
+      resolvePull({ books: [{ id: 'old-book', synced_at: '2026-01-02T00:00:00Z' }] });
+      await pullDone;
+    });
+
+    expect(result.current.syncedBooks).toBeNull();
+    expect(updateCursor).not.toHaveBeenCalled();
+    expect(h.storeState.settings.lastSyncedAtBooks).toBe(0);
+    expect(h.storeState.saveSettings).not.toHaveBeenCalled();
+    await oldPull('books', 0, updateCursor, vi.fn());
+    expect(syncClientMock.pullChanges).toHaveBeenCalledOnce();
   });
 });

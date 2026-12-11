@@ -1,7 +1,8 @@
+import { checkAbort } from '@/utils/serverFetch';
 import { Book, BookConfig, BookNote, BookDataRecord } from '@/types/book';
 import { getAPIBaseUrl } from '@/services/environment';
-import { getAccessToken } from '@/utils/access';
-import { fetchWithTimeout } from '@/utils/fetch';
+import { getServerGeneration } from '@/services/customServerConfig';
+import { fetchWithSession } from '@/utils/fetch';
 
 const getSyncApiEndpoint = () => `${getAPIBaseUrl()}/sync`;
 
@@ -65,27 +66,20 @@ export class SyncClient {
     metaHash?: string,
     limit?: number,
   ): Promise<SyncResult> {
-    const token = await getAccessToken();
-    if (!token) throw new Error('Not authenticated');
+    const { signal } = getServerGeneration();
 
     const limitParam = limit && limit > 0 ? `&limit=${encodeURIComponent(limit)}` : '';
     const url = `${getSyncApiEndpoint()}?since=${encodeURIComponent(since)}&type=${type ?? ''}&book=${book ?? ''}&meta_hash=${metaHash ?? ''}${limitParam}`;
-    const res = await fetchWithTimeout(
-      url,
-      {
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-      },
-      15000,
-    );
+    const res = await fetchWithSession(url, {}, 15000);
 
     if (!res.ok) {
       const error = await res.json();
       throw new Error(`Failed to pull changes: ${error.error || res.statusText}`);
     }
 
-    return res.json();
+    const result: SyncResult = await res.json();
+    checkAbort(signal);
+    return result;
   }
 
   /**
@@ -93,16 +87,14 @@ export class SyncClient {
    * Uses last-writer-wins logic as implemented on the server side.
    */
   async pushChanges(payload: SyncData): Promise<SyncResult> {
-    const token = await getAccessToken();
-    if (!token) throw new Error('Not authenticated');
+    const { signal } = getServerGeneration();
 
-    const res = await fetchWithTimeout(
+    const res = await fetchWithSession(
       getSyncApiEndpoint(),
       {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify(payload),
       },
@@ -114,6 +106,8 @@ export class SyncClient {
       throw new Error(`Failed to push changes: ${error.error || res.statusText}`);
     }
 
-    return res.json();
+    const result: SyncResult = await res.json();
+    checkAbort(signal);
+    return result;
   }
 }

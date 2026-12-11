@@ -7,16 +7,15 @@ const { authFetch } = vi.hoisted(() => ({ authFetch: vi.fn<typeof fetch>() }));
 // together with the SIGNED_OUT event that clears the app's local session.
 vi.mock('@/utils/supabase', async () => {
   const { createClient } = await import('@supabase/supabase-js');
-  return {
-    supabase: createClient('https://auth.example.test', 'test-anon-key', {
-      global: { fetch: authFetch },
-      auth: {
-        autoRefreshToken: false,
-        detectSessionInUrl: false,
-        storageKey: 'logout-test-session',
-      },
-    }),
-  };
+  const client = createClient('https://auth.example.test', 'test-anon-key', {
+    global: { fetch: authFetch },
+    auth: {
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+      storageKey: 'logout-test-session',
+    },
+  });
+  return { supabase: client, getSupabaseClient: () => client };
 });
 
 vi.mock('posthog-js', () => ({ default: { identify: vi.fn() } }));

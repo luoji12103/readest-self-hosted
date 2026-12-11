@@ -10,9 +10,12 @@ import { getXPointerFromCFI, getCFIFromXPointer, getCFIFromXPointerRange } from 
 import { getCFIFromCrossPointAnchor, getCrossPointAnchorFromCFI } from '@/utils/crosspointClipping';
 import { getIndexFromCfi } from '@/utils/cfi';
 import { incomingNoteWins, nextBooknoteStamp } from '@/utils/booknoteStamp';
+import { isServerGenerationCurrent, subscribeBeforeServerSwitch } from '@/services/runtimeConfig';
+import { useServerGeneration } from '@/hooks/useServerGeneration';
 import { removeBookNoteOverlays } from '../utils/annotatorUtil';
 
 export const useNotesSync = (bookKey: string) => {
+  const generation = useServerGeneration();
   const { user } = useAuth();
   const { syncedNotes, syncNotes, lastSyncedAtNotes, useSyncInited } = useSync(bookKey);
   const { getConfig, setConfig, getBookData } = useBookDataStore();
@@ -24,6 +27,16 @@ export const useNotesSync = (bookKey: string) => {
   // that doesn't store it, doesn't push the same notes on every sync.
   const xpointerTriedRef = useRef(new Map<string, string>());
   const anchorTriedRef = useRef(new Map<string, string>());
+
+  useEffect(
+    () =>
+      subscribeBeforeServerSwitch(() => {
+        pushedAtRef.current.clear();
+        xpointerTriedRef.current.clear();
+        anchorTriedRef.current.clear();
+      }),
+    [],
+  );
 
   const config = getConfig(bookKey);
 
@@ -74,6 +87,7 @@ export const useNotesSync = (bookKey: string) => {
 
     const enriched: BookNote[] = [];
     for (let note of notes) {
+      if (!isServerGenerationCurrent(generation)) return [];
       // KOReader turns any pulled note with an xpointer into a highlight, so a
       // drawing never gets one; without it every plugin version skips it.
       if (view && needsXPointer(note)) {
@@ -106,6 +120,7 @@ export const useNotesSync = (bookKey: string) => {
         }
       }
       if (needsCrossPointAnchor(note) && bookData.bookDoc) {
+        if (!isServerGenerationCurrent(generation)) return [];
         anchorTriedRef.current.set(note.id, note.cfi);
         try {
           // No new stamp: an anchor isn't an edit, and a stamp would let this
@@ -215,12 +230,14 @@ export const useNotesSync = (bookKey: string) => {
   const handleAutoSync = useCallback(
     throttle(
       () => {
+        if (!isServerGenerationCurrent(generation)) return;
         const book = getBookData(bookKey)?.book;
         const newNotes = getNewNotes();
         if (newNotes.notes?.length) {
           // Stamped with this copy's hashes only now: until here the hash says
           // which copy a note came from, and so whether it wants back-filling.
           populateXPointersForPush(newNotes.notes).then((filled) => {
+            if (!isServerGenerationCurrent(generation)) return;
             const enriched = filled.map((note) => ({
               ...note,
               bookHash: book?.hash,
@@ -232,7 +249,7 @@ export const useNotesSync = (bookKey: string) => {
               }
             });
             syncNotes(enriched, book?.hash, book?.metaHash, 'both').then((pushed) => {
-              if (pushed !== false) return;
+              if (pushed !== false || !isServerGenerationCurrent(generation)) return;
               // What the tries worked out went with the push: try again.
               enriched.forEach((note) => {
                 xpointerTriedRef.current.delete(note.id);
@@ -250,7 +267,7 @@ export const useNotesSync = (bookKey: string) => {
       // book to be reopened on this device (#6762).
       { emitLast: true },
     ),
-    [syncNotes],
+    [syncNotes, generation],
   );
 
   // A book's first reading position is saved after its notes load, and that
@@ -264,7 +281,7 @@ export const useNotesSync = (bookKey: string) => {
     if (!hasLocation || !user || !useSyncInited) return;
     handleAutoSync();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasLocation, hasView, config?.booknotes, handleAutoSync]);
+  }, [hasLocation, hasView, config?.booknotes, handleAutoSync, user, useSyncInited]);
 
   useEffect(() => {
     // A local copy that won the merge still takes the reply's xpointers and
@@ -330,7 +347,7 @@ export const useNotesSync = (bookKey: string) => {
       return note;
     };
     const processSyncedNotes = async () => {
-      if (!syncedNotes?.length || !config) return;
+      if (!syncedNotes?.length || !config || !isServerGenerationCurrent(generation)) return;
       const view = getView(bookKey);
       const book = getBookData(bookKey)?.book;
       const newNotes = syncedNotes.filter(
@@ -339,6 +356,7 @@ export const useNotesSync = (bookKey: string) => {
       if (!newNotes.length) return;
       // Convert xpointer-only notes (from KOReader) to CFI
       const convertedNotes = await convertXPointersOnPull(newNotes);
+      if (!isServerGenerationCurrent(generation)) return;
       const oldNotes = config.booknotes ?? [];
       convertedNotes.forEach((note) => {
         if (note.deletedAt) {
@@ -369,5 +387,5 @@ export const useNotesSync = (bookKey: string) => {
     };
     processSyncedNotes();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [syncedNotes]);
+  }, [syncedNotes, generation]);
 };

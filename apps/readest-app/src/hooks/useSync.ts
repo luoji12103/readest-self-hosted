@@ -15,6 +15,8 @@ import { DBBook, DBBookConfig, DBBookNote } from '@/types/records';
 import { Book, BookConfig, BookDataRecord, BookNote } from '@/types/book';
 import { navigateToLogin } from '@/utils/nav';
 import { useReaderStore } from '@/store/readerStore';
+import { isServerGenerationCurrent, subscribeBeforeServerSwitch } from '@/services/runtimeConfig';
+import { useServerGeneration } from './useServerGeneration';
 
 const transformsFromDB = {
   books: transformBookFromDB,
@@ -124,7 +126,11 @@ export async function pullBooksPaged(
 }
 
 const ONE_DAY_IN_MS = 24 * 60 * 60 * 1000;
+const EMPTY_SYNC_RESULT: SyncResult = { books: null, configs: null, notes: null };
+
 export function useSync(bookKey?: string) {
+  const generation = useServerGeneration();
+  const [stateGeneration, setStateGeneration] = useState(generation);
   const router = useRouter();
   const { envConfig } = useEnv();
   const { settings, setSettings, saveSettings } = useSettingsStore();
@@ -143,16 +149,32 @@ export function useSync(bookKey?: string) {
 
   const [syncing, setSyncing] = useState(false);
   // null means unsynced, empty array means synced no changes
-  const [syncResult, setSyncResult] = useState<SyncResult>({
-    books: null,
-    configs: null,
-    notes: null,
-  });
+  const [syncResult, setSyncResult] = useState<SyncResult>(EMPTY_SYNC_RESULT);
   const [syncedBooks, setSyncedBooks] = useState<Book[] | null>(null);
   const [syncedConfigs, setSyncedConfigs] = useState<BookConfig[] | null>(null);
   const [syncedNotes, setSyncedNotes] = useState<BookNote[] | null>(null);
 
   const { syncClient } = useSyncContext();
+
+  useEffect(
+    () =>
+      subscribeBeforeServerSwitch(() => {
+        setSyncing(false);
+        setSyncingBooks(false);
+        setSyncingConfigs(false);
+        setSyncingNotes(false);
+        setSyncError(null);
+        setLastSyncedAtInited(false);
+        setLastSyncedAtBooks(0);
+        setLastSyncedAtConfigs(0);
+        setLastSyncedAtNotes(0);
+        setSyncResult(EMPTY_SYNC_RESULT);
+        setSyncedBooks(null);
+        setSyncedConfigs(null);
+        setSyncedNotes(null);
+      }),
+    [],
+  );
 
   useEffect(() => {
     if (!bookKey) return;
@@ -163,7 +185,7 @@ export function useSync(bookKey?: string) {
   useEffect(() => {
     if (!settings.version) return;
     if (bookKey && !config?.location) return;
-    if (lastSyncedAtInited) return;
+    if (stateGeneration === generation && lastSyncedAtInited) return;
 
     const lastSyncedBooksAt = settings.lastSyncedAtBooks ?? 0;
     const lastSyncedConfigsAt = config?.lastSyncedAtConfig ?? settings.lastSyncedAtConfigs ?? 0;
@@ -179,8 +201,9 @@ export function useSync(bookKey?: string) {
       now - lastSyncedNotesAt > 3 * ONE_DAY_IN_MS ? 0 : lastSyncedNotesAt - ONE_DAY_IN_MS,
     );
     setLastSyncedAtInited(true);
+    setStateGeneration(generation);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bookKey, settings, config]);
+  }, [bookKey, settings, config, generation]);
 
   /** Newest change this device already had before a sync, from the live store. */
   const lastSeenAt = (type: SyncType, bookId?: string) => {
@@ -206,6 +229,7 @@ export function useSync(bookKey?: string) {
     bookId?: string,
     metaHash?: string,
   ) => {
+    if (!isServerGenerationCurrent(generation)) return 0;
     setSyncing(true);
     setSyncError(null);
 
@@ -214,7 +238,9 @@ export function useSync(bookKey?: string) {
       if (type === 'books' && !bookId && !metaHash) {
         records = await pullBooksPaged(
           async (cursor, limit) => {
+            if (!isServerGenerationCurrent(generation)) throw new Error('Server changed');
             const result = await syncClient.pullChanges(cursor, type, undefined, undefined, limit);
+            if (!isServerGenerationCurrent(generation)) throw new Error('Server changed');
             return (result as unknown as Record<string, BookDataRecord[] | null | undefined>)[type];
           },
           since,
@@ -231,6 +257,7 @@ export function useSync(bookKey?: string) {
         const result = await syncClient.pullChanges(since, type, bookId, metaHash);
         records = (result as unknown as Record<string, BookDataRecord[] | null | undefined>)[type];
       }
+      if (!isServerGenerationCurrent(generation)) return 0;
       setSyncResult({ ...syncResult, [type]: records });
       // A pull looks back further than the cursor, so it brings records again.
       const seenUpTo = lastSeenAt(type, bookId);
@@ -268,6 +295,7 @@ export function useSync(bookKey?: string) {
       }
       return countSyncedRecords(type, records);
     } catch (err: unknown) {
+      if (!isServerGenerationCurrent(generation)) return 0;
       console.error(err);
       recordCloudFlow(
         'pull',
@@ -289,24 +317,28 @@ export function useSync(bookKey?: string) {
       }
       return 0;
     } finally {
-      setSyncing(false);
-      // Persist the LIVE store settings, never the hook-closure `settings`
-      // captured at this pull's render. On a slow connection a settings
-      // change that lands mid-pull (notably a WebDAV connect, which is the
-      // only integration not re-hydrated from the server replica) would be
-      // silently overwritten on disk here and read back as "Not connected"
-      // after the app is reopened. Issue #4780.
-      saveSettings(envConfig, useSettingsStore.getState().settings);
+      if (isServerGenerationCurrent(generation)) {
+        setSyncing(false);
+        // Persist the LIVE store settings, never the hook-closure `settings`
+        // captured at this pull's render. On a slow connection a settings
+        // change that lands mid-pull (notably a WebDAV connect, which is the
+        // only integration not re-hydrated from the server replica) would be
+        // silently overwritten on disk here and read back as "Not connected"
+        // after the app is reopened. Issue #4780.
+        saveSettings(envConfig, useSettingsStore.getState().settings, generation);
+      }
     }
   };
 
   const pushChanges = async (payload: SyncData): Promise<boolean> => {
+    if (!isServerGenerationCurrent(generation)) return false;
     setSyncing(true);
     setSyncError(null);
     const pushedTypes = (['books', 'configs', 'notes'] as const).filter((type) => payload[type]);
 
     try {
       const result = await syncClient.pushChanges(payload);
+      if (!isServerGenerationCurrent(generation)) return false;
       setSyncResult(result);
       for (const type of pushedTypes) {
         const seenUpTo = lastSeenAt(type, bookKey);
@@ -316,6 +348,7 @@ export function useSync(bookKey?: string) {
       }
       return true;
     } catch (err: unknown) {
+      if (!isServerGenerationCurrent(generation)) return false;
       console.error(err);
       const message = err instanceof Error ? err.message : 'Error pushing changes';
       for (const type of pushedTypes) recordCloudFlow('push', type, 0, message);
@@ -326,13 +359,13 @@ export function useSync(bookKey?: string) {
       }
       return false;
     } finally {
-      setSyncing(false);
+      if (isServerGenerationCurrent(generation)) setSyncing(false);
     }
   };
 
   const syncBooks = useCallback(
     async (books?: Book[], op: SyncOp = 'both', since?: number) => {
-      if (!lastSyncedAtInited) return;
+      if (stateGeneration !== generation || !lastSyncedAtInited) return;
       if (!isSyncCategoryEnabled('book')) return;
       if ((op === 'push' || op === 'both') && books?.length) {
         await pushChanges({ books });
@@ -348,12 +381,12 @@ export function useSync(bookKey?: string) {
       return;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [lastSyncedAtInited, lastSyncedAtBooks],
+    [lastSyncedAtInited, lastSyncedAtBooks, generation, stateGeneration],
   );
 
   const syncConfigs = useCallback(
     async (bookConfigs?: BookConfig[], bookId?: string, metaHash?: string, op: SyncOp = 'both') => {
-      if (!bookId && !lastSyncedAtInited) return;
+      if (stateGeneration !== generation || (!bookId && !lastSyncedAtInited)) return;
       if (!isSyncCategoryEnabled('progress')) return;
       if ((op === 'push' || op === 'both') && bookConfigs?.length) {
         const pushed = await pushChanges({ configs: bookConfigs });
@@ -373,12 +406,12 @@ export function useSync(bookKey?: string) {
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [lastSyncedAtInited, lastSyncedAtConfigs],
+    [lastSyncedAtInited, lastSyncedAtConfigs, generation, stateGeneration],
   );
 
   const syncNotes = useCallback(
     async (bookNotes?: BookNote[], bookId?: string, metaHash?: string, op: SyncOp = 'both') => {
-      if (!lastSyncedAtInited) return;
+      if (stateGeneration !== generation || !lastSyncedAtInited) return;
       if (!isSyncCategoryEnabled('note')) return;
       let pushed: boolean | undefined;
       if ((op === 'push' || op === 'both') && bookNotes?.length) {
@@ -400,11 +433,11 @@ export function useSync(bookKey?: string) {
       return pushed;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [lastSyncedAtInited, lastSyncedAtNotes],
+    [lastSyncedAtInited, lastSyncedAtNotes, generation, stateGeneration],
   );
 
   useEffect(() => {
-    if (!syncing && syncResult) {
+    if (stateGeneration === generation && isServerGenerationCurrent(generation) && !syncing) {
       const { books: dbBooks, configs: dbBookConfigs, notes: dbBookNotes } = syncResult;
       const books = dbBooks?.map((dbBook) =>
         transformsFromDB['books'](dbBook as unknown as DBBook),
@@ -419,19 +452,20 @@ export function useSync(bookKey?: string) {
       if (configs) setSyncedConfigs(configs);
       if (notes) setSyncedNotes(notes);
     }
-  }, [syncResult, syncing]);
+  }, [syncResult, syncing, generation, stateGeneration]);
 
+  const current = stateGeneration === generation && isServerGenerationCurrent(generation);
   return {
-    syncing: syncingBooks || syncingConfigs || syncingNotes,
-    syncError,
-    syncResult,
-    syncedBooks,
-    syncedConfigs,
-    syncedNotes,
-    lastSyncedAtBooks,
-    lastSyncedAtNotes,
-    lastSyncedAtConfigs,
-    useSyncInited: lastSyncedAtInited,
+    syncing: current && (syncingBooks || syncingConfigs || syncingNotes),
+    syncError: current ? syncError : null,
+    syncResult: current ? syncResult : EMPTY_SYNC_RESULT,
+    syncedBooks: current ? syncedBooks : null,
+    syncedConfigs: current ? syncedConfigs : null,
+    syncedNotes: current ? syncedNotes : null,
+    lastSyncedAtBooks: current ? lastSyncedAtBooks : 0,
+    lastSyncedAtNotes: current ? lastSyncedAtNotes : 0,
+    lastSyncedAtConfigs: current ? lastSyncedAtConfigs : 0,
+    useSyncInited: current && lastSyncedAtInited,
     pullChanges,
     pushChanges,
     syncBooks,

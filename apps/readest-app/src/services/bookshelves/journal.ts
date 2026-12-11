@@ -1,12 +1,17 @@
 import { bookshelfReplicaSchema, mergeBookshelfRows } from './replica';
 import type { ReplicaRow } from '@/types/replica';
 import type { BookshelfReplicaRow } from '@/types/bookshelf';
+import { getServerGeneration } from '@/services/runtimeConfig';
 
 const PREFIX = 'readest.bookshelf.pending.v1:';
 // Retained with published shelf history, including after acknowledgment. This
 // distinguishes publication from local deletion for stale windows/settings.
 const publicationKey = (id: string) => `readest.bookshelf.published.v1:${id}`;
-const keyOf = (row: ReplicaRow) => `${PREFIX}${row.user_id}:${row.replica_id}`;
+const keyOf = (row: ReplicaRow) => {
+  const { authStorageId } = getServerGeneration();
+  const scope = row.user_id && authStorageId ? `${authStorageId}:` : '';
+  return `${PREFIX}${scope}${row.user_id}:${row.replica_id}`;
+};
 /** A corrupt or schema-invalid entry is indistinguishable from no entry. */
 const readEntry = (key: string): BookshelfReplicaRow | null => {
   try {
@@ -16,14 +21,14 @@ const readEntry = (key: string): BookshelfReplicaRow | null => {
     return null;
   }
 };
-export const readPendingBookshelves = (): BookshelfReplicaRow[] => {
+export const readPendingBookshelves = (forPublish = false): BookshelfReplicaRow[] => {
   if (typeof localStorage === 'undefined') return [];
   const rows: BookshelfReplicaRow[] = [];
   for (let i = 0; i < localStorage.length; i++) {
     const key = localStorage.key(i);
     if (!key?.startsWith(PREFIX)) continue;
     const row = readEntry(key);
-    if (row) rows.push(row);
+    if (row && (!forPublish || key === keyOf(row))) rows.push(row);
   }
   return rows;
 };

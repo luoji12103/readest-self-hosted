@@ -16,9 +16,19 @@ import {
   resolveLocalBookshelf,
 } from './journal';
 import { bookshelfReplicaSchema } from './replica';
+import { getStoredAppUser } from '@/services/appAuthStorage';
+import {
+  getServerGeneration,
+  isServerGenerationCurrent,
+  type ServerGeneration,
+} from '@/services/runtimeConfig';
 
 let writes: Promise<void> = Promise.resolve();
-const persistState = (env: EnvConfigType, state: BookshelfState): Promise<void> => {
+const persistState = (
+  env: EnvConfigType,
+  state: BookshelfState,
+  generation?: ServerGeneration,
+): Promise<void> => {
   const store = useSettingsStore.getState();
   store.setSettings({
     ...store.settings,
@@ -26,17 +36,22 @@ const persistState = (env: EnvConfigType, state: BookshelfState): Promise<void> 
   });
   const save = async () => {
     const latest = useSettingsStore.getState();
-    await latest.saveSettings(env, latest.settings);
+    await latest.saveSettings(env, latest.settings, generation);
   };
   writes = writes.catch(() => {}).then(save);
   return writes;
 };
-const publishPendingBookshelves = async (env: EnvConfigType, userId: string | null) => {
+const publishPendingBookshelves = async (
+  env: EnvConfigType,
+  userId: string | null,
+  generation: ServerGeneration,
+) => {
+  if (!isServerGenerationCurrent(generation)) return;
   const ctx = getReplicaSync();
   if (!ctx || !userId || !isSyncCategoryEnabled('bookshelf')) return;
   const rows: ReplicaRow[] = [];
   const bound: BookshelfState = { rows: {} };
-  for (const original of readPendingBookshelves()) {
+  for (const original of readPendingBookshelves(true)) {
     const row = bindBookshelfOperation(original, userId);
     if (row.user_id !== userId) continue;
     if (original.localOnly) bound.rows[row.replica_id] = row;
@@ -45,10 +60,13 @@ const publishPendingBookshelves = async (env: EnvConfigType, userId: string | nu
   // Persist the canonical rows before queuing them. Their journals are already
   // durable, so a crash during the handoff is recovered on the next load.
   if (Object.keys(bound.rows).length) await persistState(env, bound);
+  if (!isServerGenerationCurrent(generation)) return;
   for (const row of rows) ctx.manager.markDirty(row);
 };
 export const replayBookshelfOperations = async (env: EnvConfigType) => {
+  const generation = getServerGeneration();
   const userId = await getUserID();
+  if (!isServerGenerationCurrent(generation)) return;
   const pending = readPendingBookshelves();
   // Reapply the journal first: a crash between journaling and saving settings
   // cannot lose the user's changes, whether or not sync is currently enabled.
@@ -59,19 +77,19 @@ export const replayBookshelfOperations = async (env: EnvConfigType) => {
         state = mergeBookshelfStates(state, { rows: { [row.replica_id]: row } });
     await persistState(env, state);
   }
-  await publishPendingBookshelves(env, userId);
+  await publishPendingBookshelves(env, userId, generation);
 };
 export const saveBookshelfDraft = async (
   env: EnvConfigType,
   base: BookshelfDefinition[],
   draft: BookshelfDefinition[],
 ) => {
+  const generation = getServerGeneration();
   // AuthContext persists this identity on every platform. A native getUserID()
   // may refresh an expired token, so awaiting it would block durable local saves
   // offline and mistake a failed refresh for an anonymous edit. The sync manager
   // still checks the authenticated account before publishing any queued row.
-  const user = JSON.parse(localStorage.getItem('user') || '{}') as { id?: string };
-  const userId = user.id || '';
+  const userId = getStoredAppUser(generation)?.id || '';
   const { settings } = useSettingsStore.getState();
   const deviceId = settings.replicaDeviceId || 'local';
   const hlcStore = new LocalStorageHlcStore();
@@ -116,7 +134,7 @@ export const saveBookshelfDraft = async (
   // replaying — a replay would persist the very same state a second time, and
   // the editor autosaves on every keystroke.
   await persistState(env, state);
-  await publishPendingBookshelves(env, userId);
+  await publishPendingBookshelves(env, userId, generation);
 };
 export const updateBookshelf = async (
   env: EnvConfigType,
@@ -131,10 +149,12 @@ export const updateBookshelf = async (
   );
 };
 export const applyRemoteBookshelfRows = async (env: EnvConfigType, rows: ReplicaRow[]) => {
+  const generation = getServerGeneration();
+  if (!isServerGenerationCurrent(generation)) return;
   let state: BookshelfState = { rows: {} };
   for (const row of rows) {
     if (!bookshelfReplicaSchema.safeParse(row).success) continue;
     state = mergeBookshelfStates(state, { rows: { [row.replica_id]: row } });
   }
-  if (Object.keys(state.rows).length) await persistState(env, state);
+  if (Object.keys(state.rows).length) await persistState(env, state, generation);
 };

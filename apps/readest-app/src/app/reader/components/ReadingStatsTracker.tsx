@@ -19,6 +19,8 @@ import { pushStats, pullStats } from '@/services/statistics/statsSync';
 import { isSyncCategoryEnabled } from '@/services/sync/syncCategories';
 import { useSettingsStore } from '@/store/settingsStore';
 import { eventDispatcher } from '@/utils/event';
+import { getServerGeneration, isServerGenerationCurrent } from '@/services/runtimeConfig';
+import { useServerGeneration } from '@/hooks/useServerGeneration';
 
 const nowSec = () => Math.floor(Date.now() / 1000);
 
@@ -30,12 +32,15 @@ const runBestEffort = (work: Promise<unknown>): void => {
 };
 
 export default function ReadingStatsTracker({ bookKey }: { bookKey: string }) {
+  const generation = useServerGeneration();
   const { appService } = useEnv();
   // Progress lives in readerProgressStore, not readerStore.viewStates.
   const progress = useBookProgress(bookKey);
   // booksData is keyed by book id = bookKey.split('-')[0].
   const getBookData = useBookDataStore((s) => s.getBookData);
   const { user } = useAuth();
+  const authRef = useRef({ user, generation });
+  authRef.current = { user, generation };
   const coreRef = useRef(new TrackerCore(DEFAULT_STATS_TRACKING_CONFIG));
   const dbRef = useRef<StatisticsDb | null>(null);
   const idleRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -58,7 +63,15 @@ export default function ReadingStatsTracker({ bookKey }: { bookKey: string }) {
   // Book.author is the single-string author field; upsertBook takes authors: string.
   const authors = book?.author ?? '';
 
-  const syncEnabled = () => !!user && isSyncCategoryEnabled('stats');
+  const syncEnabled = (started = getServerGeneration()) => {
+    const { user, generation } = authRef.current;
+    return (
+      generation === started &&
+      isServerGenerationCurrent(started) &&
+      !!user &&
+      isSyncCategoryEnabled('stats')
+    );
+  };
 
   // BookOrbit stats push needs no Readest account — only the integration.
   const bookOrbitStatsPush = (db: StatisticsDb): Promise<unknown> | undefined => {
@@ -100,8 +113,8 @@ export default function ReadingStatsTracker({ bookKey }: { bookKey: string }) {
     });
   };
 
-  const pushToAllTargets = (db: StatisticsDb, closing = false) => {
-    if (syncEnabled()) runBestEffort(pushStats(db, new SyncClient()));
+  const pushToAllTargets = (db: StatisticsDb, closing = false, started = getServerGeneration()) => {
+    if (syncEnabled(started)) runBestEffort(pushStats(db, new SyncClient()));
     const bookOrbitPush = bookOrbitStatsPush(db);
     if (bookOrbitPush) runBestEffort(bookOrbitPush);
     const grimmoryPush = grimmoryStatsPush(db, closing);
@@ -109,10 +122,11 @@ export default function ReadingStatsTracker({ bookKey }: { bookKey: string }) {
   };
 
   const schedulePush = () => {
+    const started = getServerGeneration();
     if (pushTimerRef.current) clearTimeout(pushTimerRef.current);
     pushTimerRef.current = setTimeout(() => {
       const db = dbRef.current;
-      if (db) pushToAllTargets(db);
+      if (db) pushToAllTargets(db, false, started);
     }, 10_000);
   };
 
@@ -123,14 +137,14 @@ export default function ReadingStatsTracker({ bookKey }: { bookKey: string }) {
       StatisticsDb.open(appService).then((db) => {
         if (cancelled) return;
         dbRef.current = db;
-        if (syncEnabled()) runBestEffort(pullStats(db, new SyncClient()));
+        if (syncEnabled(generation)) runBestEffort(pullStats(db, new SyncClient()));
       }),
     );
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [appService]);
+  }, [appService, generation, user?.id]);
 
   // Persist flushed events into the statistics DB.
   const persist = async (events: FlushedEvent[]): Promise<void> => {

@@ -1,34 +1,25 @@
 'use client';
 
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAuth } from '@/context/AuthContext';
-import { handleAuthCallback } from '@/helpers/auth';
+import { handleAuthCallback, parseOAuthCallbackUrl } from '@/helpers/auth';
 
 export default function AuthCallback() {
   const router = useRouter();
   const { login } = useAuth();
+  const handled = useRef(false);
 
   useEffect(() => {
-    const hash = window.location.hash || '';
-    const params = new URLSearchParams(hash.slice(1));
-
-    const accessToken = params.get('access_token');
-    const refreshToken = params.get('refresh_token');
-    const type = params.get('type');
-    const next = params.get('next') ?? '/';
-    const error = params.get('error');
-    const errorDescription = params.get('error_description');
-    const errorCode = params.get('error_code');
+    if (handled.current) return;
+    handled.current = true;
+    const callbackUrl = window.location.href;
+    const params = parseOAuthCallbackUrl(callbackUrl);
 
     handleAuthCallback({
-      accessToken,
-      refreshToken,
-      type,
-      next,
-      error,
-      errorCode,
-      errorDescription,
+      ...params,
+      next: params.next ?? '/',
+      callbackUrl,
       login,
       navigate: router.push,
     });

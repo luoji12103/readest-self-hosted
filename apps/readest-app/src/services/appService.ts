@@ -1,5 +1,10 @@
 import { SystemSettings } from '@/types/settings';
 import { applySyncBooksAutoEnable } from '@/services/sync/cloudSyncProvider';
+import { getServerGeneration, isServerGenerationCurrent } from '@/services/runtimeConfig';
+import {
+  syncBookConfigForCurrentServer,
+  syncSettingsForCurrentServer,
+} from '@/services/sync/syncServerState';
 import {
   AppPlatform,
   AppService,
@@ -294,11 +299,11 @@ export abstract class BaseAppService implements AppService {
   async loadSettings(): Promise<SystemSettings> {
     const settings = await Settings.loadSettings(this.settingsCtx);
     this.localBooksDir = settings.localBooksDir;
-    return settings;
+    return syncSettingsForCurrentServer(settings);
   }
 
   async saveSettings(settings: SystemSettings): Promise<void> {
-    await Settings.saveSettings(this.fs, settings);
+    await Settings.saveSettings(this.fs, syncSettingsForCurrentServer(settings));
   }
 
   getCoverImageUrl = (book: Book): string => BookSvc.getCoverImageUrl(this.coverCtx, book);
@@ -510,6 +515,7 @@ export abstract class BaseAppService implements AppService {
     base: BaseDir,
     onProgress?: ProgressHandler,
   ) {
+    const generation = getServerGeneration();
     // The native downloader writes with `File::create`, which does not create
     // parent directories, so a missing bundle dir fails as an opaque
     // "No such file or directory (os error 2)" (issue #5675). The pull path
@@ -529,6 +535,8 @@ export abstract class BaseAppService implements AppService {
     // lands the bytes at the literal lfp (no base prefix) so subsequent
     // openFile(lfp, base) calls fail with "File not found".
     const dst = await this.resolveFilePath(lfp, base);
+    if (!isServerGenerationCurrent(generation))
+      throw new DOMException('Server changed', 'AbortError');
     return CloudSvc.downloadReplicaFileFromCloud(this, {
       kind,
       replicaId,
@@ -619,7 +627,7 @@ export abstract class BaseAppService implements AppService {
   }
 
   async loadBookConfig(book: Book, settings: SystemSettings): Promise<BookConfig> {
-    return BookSvc.loadBookConfig(this.fs, book, settings);
+    return syncBookConfigForCurrentServer(await BookSvc.loadBookConfig(this.fs, book, settings));
   }
 
   async fetchBookDetails(book: Book) {
@@ -627,7 +635,7 @@ export abstract class BaseAppService implements AppService {
   }
 
   async saveBookConfig(book: Book, config: BookConfig, settings?: SystemSettings) {
-    return BookSvc.saveBookConfig(this.fs, book, config, settings);
+    return BookSvc.saveBookConfig(this.fs, book, syncBookConfigForCurrentServer(config), settings);
   }
 
   async loadBookNav(book: Book) {

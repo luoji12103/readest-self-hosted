@@ -9,6 +9,8 @@ import { getDailySeconds, getStreaks, toDateKey } from '@/services/statistics/re
 import { BoxedList, SettingsRow } from '@/components/settings/primitives';
 import { formatDuration } from '@/utils/duration';
 import { getLocale } from '@/utils/misc';
+import { isServerGenerationCurrent } from '@/services/runtimeConfig';
+import { useServerGeneration } from '@/hooks/useServerGeneration';
 import ReadingTimeChart from './ReadingTimeChart';
 import ReadingHeatmap from './ReadingHeatmap';
 
@@ -28,6 +30,7 @@ interface ReadingStats {
 }
 
 const ReadingStatsContent: React.FC = () => {
+  const generation = useServerGeneration();
   const _ = useTranslation();
   const { appService } = useEnv();
   const { user } = useAuth();
@@ -37,25 +40,27 @@ const ReadingStatsContent: React.FC = () => {
   useEffect(() => {
     if (!appService) return;
     let cancelled = false;
+    const isCurrent = () => !cancelled && isServerGenerationCurrent(generation);
     const load = async (db: StatisticsDb) => {
       const [quarters, totals] = await Promise.all([
         db.getQuarterHourDurations(),
         db.getReadingTotals(),
       ]);
-      if (!cancelled) setStats({ daily: getDailySeconds(quarters), totals });
+      if (isCurrent()) setStats({ daily: getDailySeconds(quarters), totals });
     };
     StatisticsDb.open(appService)
       .then(async (db) => {
         await load(db);
         // Only an open book pulls stats, so from the library this device may
         // not have the account's other devices yet: show what's here, then pull.
-        if (user && isSyncCategoryEnabled('stats')) {
+        if (isCurrent() && user && isSyncCategoryEnabled('stats')) {
           // Loaded here so the menus that import this dialog don't pull the
           // sync client (and its API base URL) into their module graph.
           const [{ SyncClient }, { pullStats }] = await Promise.all([
             import('@/libs/sync'),
             import('@/services/statistics/statsSync'),
           ]);
+          if (!isCurrent()) return;
           await pullStats(db, new SyncClient()).catch((err) =>
             console.warn('Failed to pull reading stats:', err),
           );
@@ -64,12 +69,12 @@ const ReadingStatsContent: React.FC = () => {
       })
       .catch((err) => {
         console.error('Failed to load reading stats:', err);
-        if (!cancelled) setFailed(true);
+        if (isCurrent()) setFailed(true);
       });
     return () => {
       cancelled = true;
     };
-  }, [appService, user]);
+  }, [appService, user, generation]);
 
   if (failed) {
     return (
