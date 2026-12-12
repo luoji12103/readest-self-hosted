@@ -29,6 +29,22 @@ describe('statsSync', () => {
     expect(await stats.getCursor('push')).toBe(200);
   });
 
+  it('honors previous activation acknowledgments without inheriting unrelated cursors', async () => {
+    const stats = await db();
+    const id = await stats.upsertBook({ bookMd5: 'm', title: 'T', authors: 'A' });
+    await stats.insertPageEvent(id, { page: 1, startTime: 100, duration: 5, totalPages: 9 });
+    await stats.insertPageEvent(id, { page: 2, startTime: 200, duration: 6, totalPages: 9 });
+    await stats.setCursor('push', 50);
+    await stats.setCursor('readest:previous:push', 100);
+    await stats.setCursor('readest:previous:pull', 1000);
+    await stats.setCursor('bookorbit-push', 300);
+    const pushChanges = vi.fn().mockResolvedValue({});
+    await pushStats(stats, { pushChanges });
+    expect(pushChanges).toHaveBeenCalledOnce();
+    expect(pushChanges.mock.calls[0]![0].statPages).toEqual([expect.objectContaining({ page: 2 })]);
+    await stats.close();
+  });
+
   it('applies pulled events and advances the pull cursor', async () => {
     const stats = await db();
     const client = {

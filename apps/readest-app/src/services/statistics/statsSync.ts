@@ -33,10 +33,8 @@ const PULL_PAGE = 1000;
 export async function pushStats(stats: StatisticsDb, client: PushClient): Promise<void> {
   const generation = getServerGeneration();
   if (!isServerGenerationCurrent(generation)) return;
-  const key = generation.authStorageId
-    ? (`readest:${generation.authStorageId}:push` as const)
-    : 'push';
-  const cursor = await stats.getCursor(key);
+  // The outbound history is one local stream, even when the pull source changes.
+  const cursor = await stats.getCursor('push');
   const { events, books } = await stats.getEventsForPush(cursor);
   if (events.length === 0) return;
   const bookByHash = new Map(books.map((b) => [b.bookMd5, b]));
@@ -59,7 +57,7 @@ export async function pushStats(stats: StatisticsDb, client: PushClient): Promis
     }
     await client.pushChanges({ statBooks: chunkBooks, statPages: chunk.map(toWirePage) });
     if (!isServerGenerationCurrent(generation)) return;
-    await stats.setCursor(key, chunk[chunk.length - 1]!.startTime);
+    await stats.setCursor('push', chunk[chunk.length - 1]!.startTime);
     i = end;
   }
 }

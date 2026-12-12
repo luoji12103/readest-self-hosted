@@ -1,0 +1,153 @@
+import { cleanup, render, waitFor } from '@testing-library/react';
+import { afterEach, expect, it, vi } from 'vitest';
+import ReadingStatsTracker from '@/app/reader/components/ReadingStatsTracker';
+import { SyncClient, type SyncData } from '@/libs/sync';
+import { clearCustomServerConfig, saveCustomServerConfig } from '@/services/customServerConfig';
+import { migrate } from '@/services/database/migrate';
+import { getMigrations } from '@/services/database/migrations';
+import { NodeDatabaseService } from '@/services/database/nodeDatabaseService';
+import { StatisticsDb } from '@/services/statistics/statisticsDb';
+import * as sync from '@/services/statistics/statsSync';
+import { useSettingsStore } from '@/store/settingsStore';
+import { getSupabaseClient } from '@/utils/supabase';
+
+vi.mock('@/context/EnvContext', () => ({ useEnv: () => ({ appService: {} }) }));
+vi.mock('@/context/AuthContext', () => ({ useAuth: () => ({ user: { id: 'b' } }) }));
+vi.mock('@/store/bookDataStore', () => ({
+  useBookDataStore: () => () => ({ book: { hash: 'bbook', title: 'B book', author: 'Bob' } }),
+}));
+vi.mock('@/store/readerProgressStore', () => ({
+  useBookProgress: () => null,
+  getBookProgress: () => null,
+}));
+vi.mock('@/services/tts/TTSSessionManager', () => ({
+  ttsSessionManager: { getPlaybackState: () => null },
+  getBookHashFromKey: (key: string) => key.split('-')[0],
+}));
+
+afterEach(async () => {
+  cleanup();
+  await getSupabaseClient().auth.stopAutoRefresh();
+  await getSupabaseClient().auth.signOut({ scope: 'local' });
+  clearCustomServerConfig();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+});
+
+async function signIn(id: string) {
+  const api = `https://${id}.example.test`;
+  saveCustomServerConfig({
+    serverBaseUrl: api,
+    apiBaseUrl: api,
+    supabaseUrl: `https://auth-${id}.example.test`,
+    supabaseAnonKey: `sb_publishable_key_${id}`,
+    fetchedAt: 1,
+  });
+  const { error } = await getSupabaseClient().auth.signInWithPassword({
+    email: 'test@example.test',
+    password: 'sample',
+  });
+  expect(error).toBeNull();
+}
+
+it.each([
+  false,
+  true,
+])('does not replay acknowledged history on close (new page: %s)', async (newPage) => {
+  vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
+  const { settings } = useSettingsStore.getState();
+  useSettingsStore.setState({
+    settings: {
+      ...settings,
+      bookorbit: { ...settings.bookorbit, enabled: false },
+      grimmory: { ...settings.grimmory, enabled: false },
+    },
+  });
+  const connection = await NodeDatabaseService.open(':memory:');
+  const posts: { url: string; auth: string | null; body: SyncData }[] = [];
+  const pulls: string[] = [];
+  vi.stubGlobal('fetch', async (input: RequestInfo, init: RequestInit) => {
+    const req = new Request(input, init);
+    const url = new URL(req.url);
+    if (url.pathname === '/auth/v1/logout') return new Response(null, { status: 204 });
+    if (url.pathname === '/auth/v1/token') {
+      const id = url.hostname.split('.')[0]!.slice(-1);
+      return Response.json({
+        access_token: `session-${id}`,
+        refresh_token: `refresh-${id}`,
+        expires_in: 3600,
+        token_type: 'bearer',
+        user: { id },
+      });
+    }
+    if (req.method === 'GET') {
+      pulls.push(`${url.hostname}:${url.searchParams.get('since')}`);
+      if (pulls.length !== 1) return Response.json({});
+      return Response.json({
+        statBooks: [{ book_hash: 'A-secret', title: 'only from A', authors: 'Alice' }],
+        statPages: [
+          {
+            book_hash: 'A-secret',
+            page: 42,
+            start_time: 100,
+            duration: 5,
+            total_pages: 100,
+            updated_at_ms: 1000,
+          },
+        ],
+      });
+    }
+    posts.push({ url: req.url, auth: req.headers.get('authorization'), body: await req.json() });
+    return Response.json({});
+  });
+  try {
+    await migrate(connection, getMigrations('statistics'));
+    const stats = StatisticsDb.from(connection);
+    await signIn('a');
+    await sync.pullStats(stats, new SyncClient());
+    await sync.pushStats(stats, new SyncClient());
+    await sync.pushStats(stats, new SyncClient());
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).toMatchObject({
+      auth: 'Bearer session-a',
+      body: { statPages: [{ page: 42 }] },
+    });
+
+    await signIn('b');
+    vi.spyOn(StatisticsDb, 'open').mockResolvedValue(stats);
+    const push = vi.spyOn(sync, 'pushStats');
+    const reader = render(<ReadingStatsTracker bookKey='bbook-view1' />);
+    await waitFor(() =>
+      expect(pulls).toEqual(['a.example.test:0', 'a.example.test:1000', 'b.example.test:0']),
+    );
+    if (newPage) {
+      const id = await stats.upsertBook({ bookMd5: 'bbook', title: 'B book', authors: 'Bob' });
+      await stats.insertPageEvent(id, { page: 3, startTime: 200, duration: 8, totalPages: 120 });
+      await stats.recomputeBookTotals(id);
+    }
+    reader.unmount();
+    await waitFor(() => expect(push).toHaveBeenCalledOnce());
+    await push.mock.results[0]!.value;
+    expect(posts.slice(1)).toEqual(
+      newPage
+        ? [
+            {
+              url: 'https://b.example.test/api/sync',
+              auth: 'Bearer session-b',
+              body: {
+                statBooks: [{ book_hash: 'bbook', title: 'B book', authors: 'Bob' }],
+                statPages: [
+                  { book_hash: 'bbook', page: 3, start_time: 200, duration: 8, total_pages: 120 },
+                ],
+              },
+            },
+          ]
+        : [],
+    );
+    expect((await stats.getBookByMd5('A-secret'))?.total_read_time).toBe(5);
+  } finally {
+    useSettingsStore.setState({ settings });
+    await connection.close();
+  }
+});

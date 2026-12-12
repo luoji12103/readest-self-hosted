@@ -381,6 +381,15 @@ export class StatisticsDb {
   }
 
   async getCursor(key: CursorKey): Promise<number> {
+    // Include acknowledgments already written under per-activation keys. Pull
+    // timestamps and the other integrations have independent timelines.
+    if (key === 'push') {
+      const rows = await this.read<{ value: number | null }>(
+        `SELECT MAX(value) AS value FROM readest_stat_sync_state
+         WHERE key = 'push' OR key GLOB 'readest:*:push'`,
+      );
+      return rows[0]?.value ?? 0;
+    }
     const rows = await this.read<{ value: number }>(
       `SELECT value FROM readest_stat_sync_state WHERE key = ?`,
       [key],
@@ -392,7 +401,8 @@ export class StatisticsDb {
     await this.withAccess(() =>
       this.db.execute(
         `INSERT INTO readest_stat_sync_state (key, value) VALUES (?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+       ON CONFLICT(key) DO UPDATE SET value =
+         CASE WHEN excluded.key = 'push' THEN max(value, excluded.value) ELSE excluded.value END`,
         [key, value],
       ),
     );
