@@ -1,5 +1,7 @@
 import { installLocks, removeLocks } from '../helpers/libraryLocks';
-import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
+import { createElement } from 'react';
+import SendPage from '@/app/send/page';
+import { act, cleanup, fireEvent, render, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { useInboxDrainer } from '@/hooks/useInboxDrainer';
 import { useBooksSync } from '@/app/library/hooks/useBooksSync';
@@ -52,7 +54,9 @@ vi.mock('@/store/settingsStore', () => {
   return { useSettingsStore: Object.assign(getState, { getState }) };
 });
 vi.mock('@/services/send/devicePrefs', () => ({ isInboxDrainEnabled: () => true }));
-vi.mock('@/services/send/conversion/conversionWorker', () => ({}));
+vi.mock('@/services/send/conversion/conversionWorker', () => ({
+  convertFileIfNeeded: async (file: File) => file,
+}));
 vi.mock('@/utils/fetch', () => ({ fetchWithAuth: vi.fn() }));
 
 let appService: Partial<AppService>;
@@ -382,6 +386,42 @@ const reloadHashes = async (fs: FileSystem) =>
     .filter((book) => !book.deletedAt)
     .map((book) => book.hash)
     .sort();
+
+it.each([
+  false,
+  true,
+])('only reports a cold /send reimport after restoring the observed deletion (conflict: %s)', async (conflict) => {
+  const { files, fs } = startImport('manual');
+  const deleted = { ...oldBook, hash: 'new-hash', updatedAt: 100, deletedAt: 100 };
+  files.set('library.json', JSON.stringify([deleted]));
+  useLibraryStore.getState().setLibrary([]);
+  useLibraryStore.setState({ libraryLoaded: false });
+  appService.loadLibraryBooks = async () => {
+    const snapshot = await loadLibraryBooks(fs, async () => '');
+    if (conflict) {
+      files.set('library.json', JSON.stringify([{ ...deleted, updatedAt: 200, deletedAt: 200 }]));
+    }
+    return snapshot;
+  };
+  const page = render(createElement(SendPage));
+  fireEvent.drop(page.getByRole('button', { name: /Drop a book/ }), {
+    dataTransfer: { files: [new File(['new bytes'], 'book.epub')] },
+  });
+  await waitFor(() => expect(page.queryByText('Working…')).toBeNull());
+  const success = page.queryByText('Added to your library. It will sync to your other devices.');
+  if (conflict) {
+    expect(success).toBeNull();
+    expect(page.getByText(/Library changed/)).toBeTruthy();
+    expect(transferManager.queueUpload).not.toHaveBeenCalled();
+    expect(visibleHashes()).toEqual([]);
+    expect(await reloadHashes(fs)).toEqual([]);
+  } else {
+    expect(success).toBeTruthy();
+    expect(transferManager.queueUpload).toHaveBeenCalledOnce();
+    expect(visibleHashes()).toEqual(['new-hash']);
+    expect(await reloadHashes(fs)).toEqual(['new-hash']);
+  }
+});
 
 async function importFromSend() {
   const book = await ingestFile(

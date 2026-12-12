@@ -9,6 +9,7 @@ import { useLibraryStore } from '@/store/libraryStore';
 import { useTranslation } from '@/hooks/useTranslation';
 import { isTauriAppPlatform } from '@/services/environment';
 import { ingestFile } from '@/services/ingestService';
+import { getServerGeneration, isServerGenerationCurrent } from '@/services/runtimeConfig';
 import {
   convertFileIfNeeded,
   convertToEpubWithWorker,
@@ -54,13 +55,35 @@ export default function SendPage() {
   const importResolvedFile = useCallback(
     async (file: File, id: string, label: string) => {
       if (!appService) throw new Error('App not ready');
-      const { library } = useLibraryStore.getState();
+      const generation = getServerGeneration();
+      const assertCurrent = () => {
+        if (!isServerGenerationCurrent(generation))
+          throw new DOMException('Server changed', 'AbortError');
+      };
+      // A direct visit can precede the library page. Dedup must observe the
+      // actual deletion before a reimport can replace it.
+      if (!useLibraryStore.getState().libraryLoaded) {
+        const loaded = await appService.loadLibraryBooks();
+        assertCurrent();
+        const state = useLibraryStore.getState();
+        if (!state.libraryLoaded) state.setLibrary(loaded);
+      }
       const book = await ingestFile(
-        { file, books: library, forceUpload: true },
-        { appService, settings, isLoggedIn: !!user },
+        { file, books: useLibraryStore.getState().library, forceUpload: true },
+        {
+          appService,
+          settings,
+          isLoggedIn: !!user,
+          serverGeneration: generation,
+          commitBooks: (changes, original) =>
+            useLibraryStore.getState().updateBooks(envConfig, changes, {
+              requirePersisted: true,
+              original,
+              assertCurrent,
+            }),
+        },
       );
       if (!book) throw new Error('Import produced no book');
-      await useLibraryStore.getState().updateBooks(envConfig, [book]);
       setItem(id, { status: 'done', label: book.title || label });
     },
     [appService, settings, user, envConfig, setItem],
