@@ -11,6 +11,7 @@ import {
 import type { Book } from '@/types/book';
 import type { AppService, FileSystem } from '@/types/system';
 import { fetchWithAuth } from '@/utils/fetch';
+import { installLocks, removeLocks } from '../helpers/libraryLocks';
 import { tauriDownload } from '@/utils/transfer';
 
 vi.mock('@tauri-apps/plugin-fs', () => ({ rename: vi.fn() }));
@@ -38,6 +39,7 @@ const fs = { exists: async () => true } as unknown as FileSystem;
 const dst = '/Books/shared/cover.png';
 
 afterEach(() => {
+  removeLocks();
   localStorage.clear();
   setCustomServerConfigStorageAdapter(null);
   files.clear();
@@ -47,6 +49,16 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
+
+const start = (server: string, book: Book) => {
+  saveCustomServerConfig({ serverBaseUrl: server, apiBaseUrl: server, fetchedAt: 1 });
+  vi.mocked(fetchWithAuth).mockResolvedValueOnce(
+    Response.json({
+      downloadUrls: { [`reader/${CLOUD_BOOKS_SUBDIR}/shared/cover.png`]: `${server}/cover` },
+    }),
+  );
+  return downloadBookCovers(appService, fs, '/Books', [book]);
+};
 
 it('keeps B’s cover when the native download from A writes its bytes last', async () => {
   vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
@@ -65,15 +77,6 @@ it('keeps B’s cover when the native download from A writes its bytes last', as
     files.set(String(to), files.get(String(from))!);
     files.delete(String(from));
   });
-  const start = (server: string, book: Book) => {
-    saveCustomServerConfig({ serverBaseUrl: server, apiBaseUrl: server, fetchedAt: 1 });
-    vi.mocked(fetchWithAuth).mockResolvedValueOnce(
-      Response.json({
-        downloadUrls: { [`reader/${CLOUD_BOOKS_SUBDIR}/shared/cover.png`]: `${server}/cover` },
-      }),
-    );
-    return downloadBookCovers(appService, fs, '/Books', [book]);
-  };
   const oldBook = { hash: 'shared' } as Book;
   const newBook = { hash: 'shared' } as Book;
   const oldDownload = start('https://a.example.test', oldBook);
@@ -151,4 +154,50 @@ it('returns response headers without staging direct native downloads', async () 
     expect.objectContaining({ staged: false, filePath: dst }),
   );
   expect(close).not.toHaveBeenCalled();
+});
+
+it.each([
+  false,
+  true,
+])('publishes in order when A is inside rename and B finishes downloading (switch again: %s)', async (switchAgain) => {
+  vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
+  const blocked = Promise.withResolvers<void>();
+  installLocks(blocked.resolve);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  vi.mocked(invoke).mockImplementation(async (_, args) => {
+    const { url, filePath } = args as { url: string; filePath: string };
+    files.set(filePath, url);
+    return { headers: {}, stage: url.startsWith('https://a.') ? 1 : 2 };
+  });
+  vi.mocked(rename).mockImplementation(async (from, to) => {
+    if (files.get(String(from)) === 'https://a.example.test/cover') {
+      entered.resolve();
+      await release.promise;
+    }
+    files.set(String(to), files.get(String(from))!);
+    files.delete(String(from));
+  });
+  const a = { hash: 'shared' } as Book;
+  const b = { hash: 'shared' } as Book;
+  const first = start('https://a.example.test', a);
+  await entered.promise;
+  const second = start('https://b.example.test', b);
+  await Promise.race([blocked.promise, second]);
+  if (switchAgain) {
+    const url = 'https://c.example.test';
+    saveCustomServerConfig({ serverBaseUrl: url, apiBaseUrl: url, fetchedAt: 1 });
+  }
+  release.resolve();
+  await Promise.all([first, second]);
+  expect(a.coverDownloadedAt).toBeUndefined();
+  if (switchAgain) {
+    expect(rename).toHaveBeenCalledOnce();
+    expect(b.coverDownloadedAt).toBeUndefined();
+    expect([...files.keys()]).toEqual([dst]);
+  } else {
+    expect([...files]).toEqual([[dst, 'https://b.example.test/cover']]);
+    expect(b.coverDownloadedAt).toBeGreaterThan(0);
+  }
+  expect(close.mock.calls.flat().sort()).toEqual([1, 2]);
 });

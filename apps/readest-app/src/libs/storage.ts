@@ -1,6 +1,7 @@
 import { rename } from '@tauri-apps/plugin-fs';
 import { v4 as uuidv4 } from 'uuid';
 import { getAPIBaseUrl, isWebAppPlatform } from '@/services/environment';
+import { withLibraryLock } from '@/services/libraryLock';
 import { AppService } from '@/types/system';
 import {
   getServerGeneration,
@@ -239,10 +240,13 @@ export const downloadFile = async ({
         singleThreaded,
         skipSslVerification,
         generation
-          ? async () => {
-              assertCurrentServer(generation);
-              await rename(target, dst);
-            }
+          ? () =>
+              // An already dispatched rename cannot be cancelled. Queue only
+              // publication so the newest server always gets the last write.
+              withLibraryLock(`download:${dst}`, async () => {
+                assertCurrentServer(generation);
+                await rename(target, dst);
+              })
           : undefined,
       );
     } catch (error) {
