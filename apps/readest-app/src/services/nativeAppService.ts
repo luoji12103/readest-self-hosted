@@ -563,10 +563,13 @@ export const nativeFileSystem: FileSystem = {
     const { fp, baseDir } = this.resolvePath(path, base);
 
     try {
-      const res = await exists(fp, baseDir ? { baseDir } : undefined);
-      return res;
+      if (!options?.throwOnError) return await exists(fp, baseDir ? { baseDir } : undefined);
+      // The plugin's exists uses Path::exists, which also returns false on I/O
+      // errors. stat preserves the OS code (missing file or Windows path).
+      await stat(fp, baseDir ? { baseDir } : undefined);
+      return true;
     } catch (error) {
-      if (options?.throwOnError) throw error;
+      if (options?.throwOnError && !/\(os error [23]\)$/.test(String(error))) throw error;
       return false;
     }
   },
