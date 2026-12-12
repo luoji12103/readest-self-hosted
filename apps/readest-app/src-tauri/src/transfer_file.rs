@@ -85,6 +85,8 @@ pub enum Error {
     Request(#[from] reqwest::Error),
     #[error("{0}")]
     ContentLength(String),
+    #[error("Unexpected Content-Encoding in file download")]
+    ContentEncoding,
     #[error("request failed with status code {0}: {1}")]
     HttpErrorCode(u16, String),
     #[error("permission denied: path not in filesystem scope: {0}")]
@@ -386,11 +388,23 @@ pub async fn download_file<R: tauri::Runtime>(
     })
 }
 
+fn check_content_encoding(response: &reqwest::Response) -> Result<()> {
+    if response
+        .headers()
+        .get_all(reqwest::header::CONTENT_ENCODING)
+        .iter()
+        .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return Err(Error::ContentEncoding);
+    }
+    Ok(())
+}
+
 async fn read_range(
     mut response: reqwest::Response,
     start: u64,
     end: u64,
-    total: u64,
+    total: Option<u64>,
 ) -> Result<Vec<u8>> {
     if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         return Err(Error::HttpErrorCode(
@@ -398,7 +412,11 @@ async fn read_range(
             "expected partial content".into(),
         ));
     }
-    let expected = format!("bytes {start}-{end}/{total}");
+    check_content_encoding(&response)?;
+    let expected = match total {
+        Some(total) => format!("bytes {start}-{end}/{total}"),
+        None => format!("bytes {start}-{end}/*"),
+    };
     if !response
         .headers()
         .get("content-range")
@@ -427,13 +445,14 @@ async fn read_range(
 async fn download_to_path(
     url: &str,
     file_path: &Path,
-    headers: HashMap<String, String>,
+    mut headers: HashMap<String, String>,
     body: Option<String>,
     single_threaded: Option<bool>,
     skip_ssl_verification: Option<bool>,
     on_progress: Channel<ProgressPayload>,
 ) -> Result<HashMap<String, String>> {
     use futures::stream::{self, StreamExt};
+    use reqwest::StatusCode;
     use std::cmp::min;
     use tokio::io::AsyncSeekExt;
 
@@ -449,27 +468,25 @@ async fn download_to_path(
         verified = Some(reqwest::Client::new());
     }
     let client = builder.build()?;
-    let force_single = single_threaded.unwrap_or(false);
+    // All byte offsets and lengths must refer to the original file representation.
+    headers.retain(|key, _| {
+        !key.eq_ignore_ascii_case("accept-encoding") && !key.eq_ignore_ascii_case("range")
+    });
+    headers.insert("Accept-Encoding".into(), "identity".into());
 
-    async fn single_threaded_download(
-        client: &reqwest::Client,
-        verified: Option<&reqwest::Client>,
-        url: &str,
-        file_path: &Path,
-        headers: &HashMap<String, String>,
-        body: &Option<String>,
-        on_progress: Channel<ProgressPayload>,
-    ) -> Result<HashMap<String, String>> {
-        let response = send(client, verified, url, body.as_ref(), headers).await?;
-        if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
-            return Err(Error::ContentLength("Unexpected partial response".into()));
-        }
-        if !response.status().is_success() {
+    let full_download = async {
+        let response = send(&client, verified.as_ref(), url, body.as_ref(), &headers).await?;
+        if response.status() != StatusCode::OK {
             return Err(Error::HttpErrorCode(
                 response.status().as_u16(),
-                response.text().await.unwrap_or_default(),
+                if response.status().is_success() {
+                    "expected a complete file".into()
+                } else {
+                    response.text().await.unwrap_or_default()
+                },
             ));
         }
+        check_content_encoding(&response)?;
 
         let mut resp_headers = HashMap::new();
         for (key, value) in response.headers().iter() {
@@ -499,58 +516,55 @@ async fn download_to_path(
         }
 
         Ok(resp_headers)
-    }
+    };
 
-    if force_single {
-        return single_threaded_download(
-            &client,
-            verified.as_ref(),
-            url,
-            file_path,
-            &headers,
-            &body,
-            on_progress,
-        )
-        .await;
+    if single_threaded.unwrap_or(false) || body.is_some() {
+        return full_download.await;
     }
 
     // Check if server supports range requests
     let mut range_headers = headers.clone();
     range_headers.insert("Range".into(), "bytes=0-0".into());
     let range_resp = send(&client, verified.as_ref(), url, None, &range_headers).await?;
-    if !range_resp.status().is_success() {
-        return Err(Error::HttpErrorCode(
-            range_resp.status().as_u16(),
-            range_resp.text().await.unwrap_or_default(),
-        ));
-    }
-    if range_resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-        return single_threaded_download(
-            &client,
-            verified.as_ref(),
-            url,
-            file_path,
-            &headers,
-            &body,
-            on_progress,
-        )
-        .await;
+    match range_resp.status() {
+        // Some servers ignore Range, others reject it. Retry only the probe, never a failed part.
+        StatusCode::OK
+        | StatusCode::BAD_REQUEST
+        | StatusCode::RANGE_NOT_SATISFIABLE
+        | StatusCode::NOT_IMPLEMENTED => return full_download.await,
+        StatusCode::PARTIAL_CONTENT => {}
+        status => {
+            return Err(Error::HttpErrorCode(
+                status.as_u16(),
+                range_resp.text().await.unwrap_or_default(),
+            ));
+        }
     }
 
-    let total = range_resp
+    let total = match range_resp
         .headers()
         .get("content-range")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split_once('/'))
-        .and_then(|(_, len)| len.parse::<u64>().ok())
-        .filter(|len| *len > 0)
-        .ok_or_else(|| Error::ContentLength("Invalid Content-Range".into()))?;
+    {
+        Some((_, "*")) => None,
+        Some((_, len)) => Some(
+            len.parse::<u64>()
+                .ok()
+                .filter(|len| *len > 0)
+                .ok_or_else(|| Error::ContentLength("Invalid Content-Range".into()))?,
+        ),
+        None => return Err(Error::ContentLength("Invalid Content-Range".into())),
+    };
     let resp_headers = range_resp
         .headers()
         .iter()
         .filter_map(|(key, value)| Some((key.to_string(), value.to_str().ok()?.to_owned())))
         .collect();
     read_range(range_resp, 0, 0, total).await?;
+    let Some(total) = total else {
+        return full_download.await;
+    };
 
     // Multi-part download with range access
     let part_count = total.div_ceil(PART_SIZE);
@@ -574,7 +588,7 @@ async fn download_to_path(
                 let end = min(start + PART_SIZE - 1, total - 1);
                 headers.insert("Range".into(), format!("bytes={start}-{end}"));
                 let resp = send(client, verified, url, None, &headers).await?;
-                let bytes = read_range(resp, start, end, total).await?;
+                let bytes = read_range(resp, start, end, Some(total)).await?;
                 {
                     let mut f = file.lock().await;
                     f.seek(std::io::SeekFrom::Start(start)).await?;
@@ -778,8 +792,8 @@ mod tests {
 
     /// Serves one response per connection on 127.0.0.1 and returns the
     /// requests it received, lowercased.
-    async fn serve(
-        responses: impl FnOnce(u16) -> Vec<String> + Send + 'static,
+    async fn serve<B: AsRef<[u8]> + Send + 'static>(
+        responses: impl FnOnce(u16) -> Vec<B> + Send + 'static,
     ) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -790,7 +804,7 @@ mod tests {
                 let mut bytes = vec![0; 4096];
                 let count = stream.read(&mut bytes).await.unwrap();
                 requests.push(String::from_utf8_lossy(&bytes[..count]).to_lowercase());
-                stream.write_all(response.as_bytes()).await.unwrap();
+                stream.write_all(response.as_ref()).await.unwrap();
             }
             requests
         });
@@ -834,8 +848,16 @@ mod tests {
 
     const PROBE: &str = "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes 0-0/4\r\nContent-Length: 1\r\nConnection: close\r\n\r\nb";
 
-    async fn download(responses: Vec<String>) -> super::Result<Vec<u8>> {
+    async fn download<B: AsRef<[u8]> + Send + 'static>(
+        responses: Vec<B>,
+    ) -> super::Result<Vec<u8>> {
         let (port, server) = serve(move |_| responses).await;
+        let result = download_from(port).await;
+        server.abort();
+        result
+    }
+
+    async fn download_from(port: u16) -> super::Result<Vec<u8>> {
         let path = std::env::temp_dir().join(format!("readest-range-{}", uuid::Uuid::new_v4()));
         let result = super::download_to_path(
             &format!("http://127.0.0.1:{port}/book"),
@@ -847,7 +869,6 @@ mod tests {
             tauri::ipc::Channel::new(|_| Ok(())),
         )
         .await;
-        server.abort();
         let bytes = std::fs::read(&path);
         if bytes.is_ok() {
             std::fs::remove_file(path).unwrap();
@@ -858,6 +879,164 @@ mod tests {
 
     fn part(range: &str, len: u64, body: &str) -> String {
         format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}")
+    }
+
+    fn empty_response(status: &str) -> String {
+        format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n")
+    }
+
+    #[tokio::test]
+    async fn retries_a_rejected_range_probe_once_without_range() {
+        for status in [
+            "416 Range Not Satisfiable",
+            "400 Bad Request",
+            "501 Not Implemented",
+        ] {
+            let (port, server) =
+                serve(move |_| vec![empty_response(status), BOOK.to_owned()]).await;
+            let result = download_from(port).await;
+            assert_eq!(result.unwrap(), b"book", "probe returned {status}");
+            let requests = server.await.unwrap();
+            assert!(requests[0].contains("\r\nrange: bytes=0-0\r\n"));
+            assert!(requests[1].starts_with("get /book "));
+            assert!(!requests[1].contains("\r\nrange:"));
+        }
+    }
+
+    #[tokio::test]
+    async fn validates_unknown_length_probe_before_full_download() {
+        for invalid in [
+            part("0-0/*", 1, ""),
+            part("0-0/*", 2, "bo"),
+            part("1-1/*", 1, "o"),
+            part("0-0/0", 1, "b"),
+            part("0-0/invalid", 1, "b"),
+        ] {
+            assert!(download(vec![invalid, BOOK.to_owned()]).await.is_err());
+        }
+        assert_eq!(
+            download(vec![part("0-0/*", 1, "b"), BOOK.to_owned()])
+                .await
+                .unwrap(),
+            b"book"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_full_download_after_rejected_range_is_not_retried() {
+        let rejected = empty_response("416 Range Not Satisfiable");
+        assert!(matches!(
+            download(vec![
+                rejected.clone(),
+                empty_response("403 Forbidden"),
+                BOOK.to_owned()
+            ])
+            .await,
+            Err(super::Error::HttpErrorCode(403, _))
+        ));
+        for invalid in [
+            part("0-1/4", 2, "bo"),
+            BOOK.trim_end_matches('k').to_owned(),
+        ] {
+            assert!(download(vec![rejected.clone(), invalid, BOOK.to_owned()])
+                .await
+                .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn no_content_is_neither_a_probe_nor_a_file() {
+        let empty = empty_response("204 No Content");
+        for responses in [
+            vec![empty.clone(), empty.clone()],
+            vec![empty.clone(), BOOK.to_owned()],
+            vec![BOOK.to_owned(), empty],
+        ] {
+            assert!(download(responses).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_identity_across_redirects_for_full_and_partial_downloads() {
+        for (probe, file) in [(BOOK, BOOK.to_owned()), (PROBE, part("0-3/4", 4, "book"))] {
+            let (port, server) = serve(move |_| {
+                let moved = redirect("302 Found", "/cdn/book");
+                vec![moved.clone(), probe.to_owned(), moved, file]
+            })
+            .await;
+            assert_eq!(download_from(port).await.unwrap(), b"book");
+            for request in server.await.unwrap() {
+                assert!(
+                    request.contains("\r\naccept-encoding: identity\r\n"),
+                    "{request}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_encoded_full_and_partial_downloads() {
+        // gzip compressed "book", including the gzip header and trailer.
+        let gzip = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xffK\xca\xcf\xcf\x06\x00\x31\xa3\xe5\xcb\x04\x00\x00\x00";
+        let encoded = |status: &str| {
+            let mut response = format!("HTTP/1.1 {status}\r\nContent-Encoding: gzip\r\nContent-Length: 24\r\nConnection: close\r\n\r\n").into_bytes();
+            response.extend_from_slice(gzip);
+            response
+        };
+        let full = encoded("200 OK");
+        let partial = encoded("206 Partial Content\r\nContent-Range: bytes 0-23/24");
+        let probe = part("0-0/24", 1, "\x1f");
+        let encoded_probe =
+            probe.replace("Content-Range:", "Content-Encoding: gzip\r\nContent-Range:");
+        for responses in [
+            vec![BOOK.as_bytes().to_vec(), full],
+            vec![probe.into_bytes(), partial],
+            vec![
+                encoded_probe.into_bytes(),
+                part("0-23/24", 24, &"x".repeat(24)).into_bytes(),
+            ],
+        ] {
+            assert!(download(responses).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn verifies_both_ranges_before_publishing_a_multipart_file() {
+        let first = "b".repeat(1_048_576);
+        for broken in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let large_part = part("0-1048575/1048579", 1_048_576, &first);
+            let server = tokio::spawn(async move {
+                for _ in 0..3 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut bytes = [0; 4096];
+                    let count = stream.read(&mut bytes).await.unwrap();
+                    let request = String::from_utf8_lossy(&bytes[..count]).to_lowercase();
+                    let response = if request.contains("range: bytes=0-0\r\n") {
+                        part("0-0/1048579", 1, "b")
+                    } else if request.contains("range: bytes=1048576-1048578\r\n") {
+                        if broken {
+                            part("1048576-1048578/1048579", 2, "en")
+                        } else {
+                            part("1048576-1048578/1048579", 3, "end")
+                        }
+                    } else {
+                        assert!(request.contains("range: bytes=0-1048575\r\n"));
+                        large_part.clone()
+                    };
+                    // A short final range can cause the client to close the other connection.
+                    let _ = stream.write_all(response.as_bytes()).await;
+                }
+            });
+            let result = download_from(port).await;
+            server.await.unwrap();
+            if broken {
+                assert!(result.is_err());
+            } else {
+                assert!(result.unwrap() == format!("{first}end").as_bytes());
+            }
+        }
     }
 
     #[tokio::test]
@@ -871,17 +1050,18 @@ mod tests {
             part("1-4/5", 4, "book"),
             String::new(),
         ] {
-            let result = download(vec![PROBE.to_owned(), response.clone()]).await;
+            let result = download(vec![PROBE.to_owned(), response.clone(), BOOK.to_owned()]).await;
             assert!(result.is_err(), "accepted {response:?} as {result:?}");
         }
     }
 
     #[tokio::test]
     async fn failed_range_probe_is_not_retried_as_a_full_download() {
-        let error = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        assert!(download(vec![error.to_owned(), BOOK.to_owned()])
-            .await
-            .is_err());
+        for status in ["403 Forbidden", "503 Service Unavailable"] {
+            let error =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            assert!(download(vec![error, BOOK.to_owned()]).await.is_err());
+        }
     }
 
     #[tokio::test]
