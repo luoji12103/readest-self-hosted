@@ -147,6 +147,14 @@ export function useInboxDrainer(): void {
 
       const importItem = async (file: File, item: DBSendInboxItem): Promise<void> => {
         assertCurrent();
+        // Dedup against the real library and finish any cold-start load before
+        // the generation check that publishes the import via updateBooks.
+        if (!useLibraryStore.getState().libraryLoaded) {
+          const loaded = await appService.loadLibraryBooks();
+          assertCurrent();
+          const state = useLibraryStore.getState();
+          if (!state.libraryLoaded) state.setLibrary(loaded);
+        }
         const { library } = useLibraryStore.getState();
         const book = await ingestFile(
           {
@@ -155,12 +163,19 @@ export function useInboxDrainer(): void {
             subjectTag: item.subject_tag ?? undefined,
             forceUpload: true,
           },
-          { appService, settings, isLoggedIn: true, serverGeneration: generation },
+          {
+            appService,
+            settings,
+            isLoggedIn: true,
+            serverGeneration: generation,
+            commitBooks: (changes) =>
+              useLibraryStore
+                .getState()
+                .updateBooks(envConfig, changes, { requirePersisted: true }),
+          },
         );
         assertCurrent();
         if (!book) throw new Error('Import produced no book');
-        // updateBooks persists the library; useBooksSync then pushes it.
-        await useLibraryStore.getState().updateBooks(envConfig, [book]);
       };
 
       const { processed, failed } = await drainInbox(

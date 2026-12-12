@@ -687,6 +687,7 @@ export abstract class BaseAppService implements AppService {
           return await LibrarySvc.saveLibraryBooks(this.fs, books, options);
         }
       }
+      if (options?.requirePersisted) throw error;
       console.warn('[library] not saved: storage permission not granted', error);
     }
   }

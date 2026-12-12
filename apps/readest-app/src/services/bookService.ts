@@ -383,6 +383,7 @@ const migratePairedAudiobook = async (
   association: PairedAudiobook,
   sourceHash: string,
   targetHash: string,
+  isCurrent?: () => boolean,
 ): Promise<PairedAudiobook> => {
   if (sourceHash === targetHash) return association;
   // Streamed from a server: no files under the old hash to carry over.
@@ -394,6 +395,7 @@ const migratePairedAudiobook = async (
   try {
     const files = [];
     for (const file of association.files) {
+      if (isCurrent && !isCurrent()) return association;
       if (!isAudiobookFilePath(sourceHash, file.path)) {
         throw new Error(`Invalid paired audiobook path: ${file.path}`);
       }
@@ -405,6 +407,7 @@ const migratePairedAudiobook = async (
     }
     return { ...association, files };
   } catch (error) {
+    if (isCurrent && !isCurrent()) throw error;
     await Promise.allSettled(copiedPaths.map((path) => fs.removeFile(path, 'Books')));
     throw error;
   }
@@ -559,6 +562,7 @@ export async function importBook(
     inPlace = false,
     lookupIndex,
     osPlatform,
+    staged,
   } = options;
   // In-place is only meaningful for formats the reader can parse natively.
   // DOCX/RTF are converted to EPUB and must be persisted into Books/ — the
@@ -573,17 +577,19 @@ export async function importBook(
   // the opened RemoteFile/NativeFile so we can close it right after convert
   // (and still in outer `finally` for non-TXT ClosableFile paths).
   let openedSource: ClosableFile | undefined;
-  let rollbackBook: Book | undefined;
+  let matchedBook: Book | undefined;
   let rollbackSnapshot: Book | undefined;
   // Set on a metaHash re-key: a deletedAt row carrying the hash the row is
   // leaving behind. deletedAt/updatedAt are stamped when the row is appended
   // past the rollback point below, so the deletion carries the commit's clock
   // — a peer touching the book mid-import must still lose LWW to it.
   let retiredTombstone: Book | undefined;
-  const rememberBookState = (book: Book) => {
-    if (rollbackBook) return;
-    rollbackBook = book;
+  const prepareExistingBook = (book: Book) => {
+    matchedBook = book;
+    // The inbox must not expose a re-key or metadata edits while I/O is pending.
+    if (staged) return { ...book };
     rollbackSnapshot = { ...book };
+    return book;
   };
   try {
     let format: BookFormat;
@@ -740,6 +746,7 @@ export async function importBook(
     }
 
     const hash = isPseStream ? md5(file as string) : (nativeHash ?? (await partialMD5(fileobj!)));
+    if (staged && !staged.isCurrent()) return null;
     let existingBook = lookupIndex
       ? lookupIndex.byHash.get(hash)
       : books.find((b) => b.hash === hash);
@@ -756,7 +763,7 @@ export async function importBook(
     let metaHashMatch = false;
     let oldBookDir: string | undefined;
     if (existingBook) {
-      rememberBookState(existingBook);
+      existingBook = prepareExistingBook(existingBook);
       if (!transient) {
         // A deleted row was left out of the metadata indexes when they were
         // built; add it back so later imports in this batch can match it.
@@ -793,8 +800,7 @@ export async function importBook(
         }
         if (firstMatch) {
           oldBookDir = getDir(firstMatch);
-          existingBook = firstMatch;
-          rememberBookState(existingBook);
+          existingBook = prepareExistingBook(firstMatch);
           metaHashMatch = true;
           existingBook.createdAt = Date.now();
           existingBook.updatedAt = Date.now();
@@ -803,7 +809,15 @@ export async function importBook(
       // One book, last import wins: re-importing a retired version un-deletes
       // its row above, and the live version is merged into it here.
       if (existingBook) {
-        mergeResult = await mergeBooks(fs, books, existingBook, lookupIndex, stableHash);
+        // mergeBooks excludes the matched row by identity, not by hash.
+        mergeResult = await mergeBooks(
+          fs,
+          books,
+          matchedBook ?? existingBook,
+          lookupIndex,
+          stableHash,
+        );
+        if (staged && !staged.isCurrent()) return null;
         bestConfigData = mergeResult?.configData;
       }
     }
@@ -915,6 +929,7 @@ export async function importBook(
       !!fileobj &&
       (!(await fs.exists(bookFilename, 'Books')) ||
         (overwrite && file !== `${await fs.getPrefix('Books')}/${bookFilename}`));
+    if (staged && !staged.isCurrent()) return null;
     if (willWriteBookFile && fileobj) {
       if (/(\.txt|\.docx|\.rtf)$/i.test(filename)) {
         // The import converted fileobj in memory; the file at `path` still
@@ -955,6 +970,7 @@ export async function importBook(
       const oldCoverPath = `${oldBookDir}/cover.png`;
       try {
         if (await fs.exists(oldCoverPath, 'Books')) {
+          if (staged && !staged.isCurrent()) return null;
           await fs.copyFile(oldCoverPath, 'Books', getCoverFilename(book), 'Books');
         }
       } catch (error) {
@@ -971,6 +987,7 @@ export async function importBook(
       }
       if (cover) {
         const coverBytes = await cover.arrayBuffer();
+        if (staged && !staged.isCurrent()) return null;
         await fs.writeFile(getCoverFilename(book), 'Books', coverBytes);
       }
     }
@@ -978,6 +995,7 @@ export async function importBook(
     // can detect changes (issue #4544). Read from disk regardless of whether we
     // just wrote it — a hash-match reimport may reuse an existing cover.
     const coverHash = await computeCoverHash(fs, book);
+    if (staged && !staged.isCurrent()) return null;
     book.coverHash = coverHash;
     if (existingBook) existingBook.coverHash = coverHash;
     const prepareConfig = async (
@@ -996,6 +1014,7 @@ export async function importBook(
           config.audiobook,
           audiobookSourceHash,
           hash,
+          staged?.isCurrent,
         );
       }
       return config;
@@ -1013,6 +1032,7 @@ export async function importBook(
       // (issue #5716). Same hash means the same bytes, so an existing config
       // always belongs to this book.
       if (!(await fs.exists(getConfigFilename(book), 'Books'))) {
+        if (staged && !staged.isCurrent()) return null;
         await saveBookConfigFn(book, INIT_BOOK_CONFIG);
       }
       // Concurrent imports of identical bytes (the folder-import pool) both
@@ -1025,8 +1045,8 @@ export async function importBook(
         ? lookupIndex.byHash.get(book.hash)
         : books.find((b) => b.hash === book.hash);
       if (raced) {
-        existingBook = raced;
-      } else {
+        existingBook = staged ? { ...raced } : raced;
+      } else if (!staged) {
         books.push(book);
         if (lookupIndex) {
           lookupIndex.byHash.set(book.hash, book);
@@ -1038,33 +1058,39 @@ export async function importBook(
       // Use aggregated best config when available from deduplication
       if (bestConfigData) {
         const config = await prepareConfig(bestConfigData, mergeResult?.audiobookSourceHash);
+        if (staged && !staged.isCurrent()) return null;
         await fs.writeFile(getConfigFilename(book), 'Books', serializeRawConfig(config));
       } else {
         const oldConfigPath = `${oldBookDir}/config.json`;
         if (await fs.exists(oldConfigPath, 'Books')) {
           const configData = (await fs.readFile(oldConfigPath, 'Books', 'text')) as string;
+          if (staged && !staged.isCurrent()) return null;
           const config = await prepareConfig(configData, oldBookDir);
+          if (staged && !staged.isCurrent()) return null;
           await fs.writeFile(getConfigFilename(book), 'Books', serializeRawConfig(config));
         } else {
+          if (staged && !staged.isCurrent()) return null;
           await saveBookConfigFn(book, INIT_BOOK_CONFIG);
         }
       }
     } else if (bestConfigData) {
       // Exact hash match with duplicates removed — adopt the best config
       const config = await prepareConfig(bestConfigData, mergeResult?.audiobookSourceHash);
+      if (staged && !staged.isCurrent()) return null;
       await fs.writeFile(getConfigFilename(book), 'Books', serializeRawConfig(config));
     }
 
     // Past this point the target book/config is authoritative. A later cleanup
     // failure must leave the library pointing at the new hash, not roll it back
     // to a directory whose retirement may already have started.
-    rollbackBook = undefined;
+    if (staged && !staged.isCurrent()) return null;
+    matchedBook = undefined;
     rollbackSnapshot = undefined;
     if (retiredTombstone) {
       const now = Date.now();
       retiredTombstone.deletedAt = now;
       retiredTombstone.updatedAt = now;
-      books.push(retiredTombstone);
+      (staged?.retiredBooks ?? books).push(retiredTombstone);
       // Resolve the retired hash to the tombstone for the rest of the session
       // (library/page.tsx reuses one index across a batch): a later import of
       // that hash must un-delete the tombstone and merge the re-keyed row in.
@@ -1079,22 +1105,29 @@ export async function importBook(
     const cleanupDirectories = new Set<string>();
     for (const duplicate of mergeResult?.duplicates ?? []) {
       // Stamp updatedAt too, or the retirement loses row-level LWW at peers.
-      duplicate.deletedAt = duplicate.updatedAt = Date.now();
+      const now = Date.now();
+      if (staged) staged.retiredBooks.push({ ...duplicate, deletedAt: now, updatedAt: now });
+      else duplicate.deletedAt = duplicate.updatedAt = now;
       cleanupDirectories.add(getDir(duplicate));
     }
     if (metaHashMatch && oldBookDir && oldBookDir !== getDir(book)) {
       cleanupDirectories.add(oldBookDir);
     }
     cleanupDirectories.delete(getDir(book));
-    for (const directory of cleanupDirectories) {
-      try {
-        if (await fs.exists(directory, 'Books')) {
-          await fs.removeDir(directory, 'Books', true);
+    const cleanup = async () => {
+      for (const directory of cleanupDirectories) {
+        try {
+          if (await fs.exists(directory, 'Books')) {
+            if (staged && !staged.isCurrent()) return;
+            await fs.removeDir(directory, 'Books', true);
+          }
+        } catch (error) {
+          console.warn('Failed to clean up merged book directory:', directory, error);
         }
-      } catch (error) {
-        console.warn('Failed to clean up merged book directory:', directory, error);
       }
-    }
+    };
+    if (staged) staged.cleanup = cleanup;
+    else await cleanup();
 
     // update file links with url or path or content uri
     if (isPseStream) {
@@ -1149,8 +1182,8 @@ export async function importBook(
 
     return existingBook || book;
   } catch (error) {
-    if (rollbackBook && rollbackSnapshot) {
-      const target = rollbackBook as unknown as Record<string, unknown>;
+    if (matchedBook && rollbackSnapshot) {
+      const target = matchedBook as unknown as Record<string, unknown>;
       for (const key of Object.keys(target)) delete target[key];
       Object.assign(target, rollbackSnapshot);
     }

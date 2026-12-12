@@ -79,6 +79,8 @@ export interface FileSystem {
 }
 
 export interface SaveLibraryBooksOptions {
+  /** Propagate Android storage permission denial when cleanup depends on a durable index. */
+  requirePersisted?: boolean;
   /**
    * Overwrite `library.json` with exactly the given set, allowing it to shrink.
    * Reserved for deliberate, authoritative rewrites (tombstone GC, explicit

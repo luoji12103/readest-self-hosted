@@ -317,6 +317,16 @@ describe('BaseAppService', () => {
       expect(LibrarySvc.saveLibraryBooks).toHaveBeenCalledTimes(1);
     });
 
+    test('on Android, propagates permission denial when cleanup requires a durable save', async () => {
+      service.isAndroidApp = true;
+      const error = permError();
+      vi.mocked(LibrarySvc.saveLibraryBooks).mockRejectedValue(error);
+      vi.mocked(requestStoragePermission).mockResolvedValue(false);
+
+      await expect(service.saveLibraryBooks([], { requirePersisted: true })).rejects.toBe(error);
+      expect(LibrarySvc.saveLibraryBooks).toHaveBeenCalledTimes(1);
+    });
+
     test('only prompts once per session across repeated failing saves', async () => {
       service.isAndroidApp = true;
       vi.mocked(LibrarySvc.saveLibraryBooks).mockRejectedValue(permError());

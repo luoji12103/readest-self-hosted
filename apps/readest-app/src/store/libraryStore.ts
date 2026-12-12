@@ -5,6 +5,8 @@ import { BOOK_UNGROUPED_NAME } from '@/services/constants';
 import { md5Fingerprint } from '@/utils/md5';
 import { isMainAppWindow } from '@/utils/window';
 
+type UpdateBooksOptions = { skipSave?: boolean; requirePersisted?: boolean };
+
 interface LibraryState {
   library: Book[]; // might contain deleted books
   libraryLoaded: boolean;
@@ -44,7 +46,7 @@ interface LibraryState {
   updateBooks: (
     envConfig: EnvConfigType,
     books: Book[],
-    options?: { skipSave?: boolean },
+    options?: UpdateBooksOptions,
   ) => Promise<void>;
   setCurrentBookshelf: (bookshelf: Book[]) => void;
   refreshGroups: () => void;
@@ -174,11 +176,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     });
     await appService.saveLibraryBooks(newLibrary);
   },
-  updateBooks: async (
-    envConfig: EnvConfigType,
-    books: Book[],
-    options?: { skipSave?: boolean },
-  ) => {
+  updateBooks: async (envConfig: EnvConfigType, books: Book[], options?: UpdateBooksOptions) => {
     if (!books?.length) return;
 
     // Hardening: if a caller (e.g. /send, the inbox drainer) hits us before
@@ -208,7 +206,11 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
 
     if (!options?.skipSave) {
       const appService = await envConfig.getAppService();
-      await appService.saveLibraryBooks(newLibrary);
+      if (options?.requirePersisted) {
+        await appService.saveLibraryBooks(newLibrary, { requirePersisted: true });
+      } else {
+        await appService.saveLibraryBooks(newLibrary);
+      }
     }
   },
 

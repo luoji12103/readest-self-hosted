@@ -1,4 +1,4 @@
-import type { Book, BookLookupIndex } from '@/types/book';
+import type { Book, BookLookupIndex, ImportBookOptions } from '@/types/book';
 import type { AppService, OsPlatform } from '@/types/system';
 import type { SystemSettings } from '@/types/settings';
 import { transferManager } from '@/services/transferManager';
@@ -12,11 +12,10 @@ import {
   type ServerGeneration,
 } from './runtimeConfig';
 
-export interface IngestFileDeps {
+export type IngestFileDeps = {
   appService: AppService;
   settings: SystemSettings;
   isLoggedIn: boolean;
-  serverGeneration?: ServerGeneration;
   /**
    * Pre-resolved absolute path to Readest's own `Books/` directory. When
    * provided, any source file already living under this prefix is excluded
@@ -27,7 +26,10 @@ export interface IngestFileDeps {
    * unavailable — in-place decisions will then proceed without this guard.
    */
   appBooksPrefix?: string | null;
-}
+} & (
+  | { serverGeneration?: undefined }
+  | { serverGeneration: ServerGeneration; commitBooks: (changes: Book[]) => Promise<void> }
+);
 
 export interface IngestFileOptions {
   /** A file path (desktop/mobile) or a File object (web). */
@@ -209,8 +211,15 @@ export async function ingestFile(
     }
   }
 
+  // The inbox can become stale during any await, including document teardown.
+  // Stage its rows privately until we can publish all changes in one store update.
+  const staged: ImportBookOptions['staged'] = deps.serverGeneration
+    ? { isCurrent: () => isServerGenerationCurrent(generation), retiredBooks: [] }
+    : undefined;
+  if (staged && !staged.isCurrent()) return null;
   const book = await appService.importBook(opts.file, opts.books, {
-    lookupIndex: opts.lookupIndex,
+    ...(staged && { staged }),
+    lookupIndex: staged ? undefined : opts.lookupIndex,
     transient: opts.transient,
     inPlace,
   });
@@ -244,6 +253,13 @@ export async function ingestFile(
       // stamped metadata edit would win the group and drop this tag.
       book.metadataUpdatedAt = book.updatedAt;
     }
+  }
+
+  if (deps.serverGeneration && staged) {
+    await deps.commitBooks([book, ...staged.retiredBooks]);
+    if (!staged.isCurrent()) return null;
+    await staged.cleanup?.();
+    if (!staged.isCurrent()) return null;
   }
 
   // Sent books force the upload so they reach the user's other devices even
