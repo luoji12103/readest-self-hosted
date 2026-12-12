@@ -1,3 +1,4 @@
+import { isTauriAppPlatform } from '@/services/environment';
 import type { AppService } from '@/types/system';
 import type { DatabaseService, DatabaseRow } from '@/types/database';
 import { DEFAULT_STATS_TRACKING_CONFIG } from '@/types/statistics';
@@ -54,22 +55,64 @@ function bindLifecycle(): void {
  * leaves this class.
  */
 export class StatisticsDb {
-  private writeLock: Promise<void> = Promise.resolve();
+  private queue: Promise<void> = Promise.resolve();
 
   private constructor(private readonly db: DatabaseService) {}
 
-  // The native lock protects only one statement. Keep other pulls and local
-  // writes out of the entire transaction, or a rollback also erases page turns.
-  private async withWriteLock<T>(write: () => Promise<T>): Promise<T> {
-    const previous = this.writeLock;
+  // All native WebViews share one connection per path. The plugin serializes
+  // individual calls, so hold the same origin-wide lock from BEGIN to rollback
+  // or commit. In particular, a push must not see rows that could roll back.
+  private async withLock<T>(task: () => Promise<T>): Promise<T> {
+    const locks = globalThis.navigator?.locks;
+    if (locks) return locks.request('readest-statistics.db', task);
+    const previous = this.queue;
     let release!: () => void;
-    this.writeLock = new Promise<void>((resolve) => (release = resolve));
+    this.queue = new Promise<void>((resolve) => (release = resolve));
     await previous;
     try {
-      return await write();
+      return await task();
     } finally {
       release();
     }
+  }
+
+  private withAccess<T>(task: () => Promise<T>): Promise<T> {
+    // Without Web Locks a JS queue covers only this window. Claim the shared
+    // native connection with BEGIN even for a read or a single local write.
+    return this.withLock(() =>
+      isTauriAppPlatform() && !globalThis.navigator?.locks ? this.transaction(task) : task(),
+    );
+  }
+
+  private async transaction<T>(task: () => Promise<T>, isCurrent = () => true): Promise<T> {
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      try {
+        await this.db.execute('BEGIN');
+        break;
+      } catch (error) {
+        // Only retry acquisition, never the body or a failed commit. A nested
+        // BEGIN leaves the owning window's transaction intact.
+        if (
+          Date.now() >= deadline ||
+          !String(error).includes('cannot start a transaction within a transaction')
+        )
+          throw error;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    }
+    try {
+      const result = await task();
+      await this.db.execute(isCurrent() ? 'COMMIT' : 'ROLLBACK');
+      return result;
+    } catch (error) {
+      await this.db.execute('ROLLBACK');
+      throw error;
+    }
+  }
+
+  private read<T extends DatabaseRow>(sql: string, params?: unknown[]): Promise<T[]> {
+    return this.withAccess(() => this.db.select<T>(sql, params));
   }
 
   /** Production entry point — opens + migrates statistics.db (per-tab singleton). */
@@ -100,7 +143,7 @@ export class StatisticsDb {
    * WAL back to 0 B. We call this when the tab is hidden so the WAL stays bounded.
    */
   async checkpoint(): Promise<void> {
-    await this.withWriteLock(() => this.db.execute('PRAGMA wal_checkpoint(TRUNCATE)'));
+    await this.withLock(() => this.db.execute('PRAGMA wal_checkpoint(TRUNCATE)'));
   }
 
   /** Checkpoint, close the underlying connection, and reset the singleton. */
@@ -115,7 +158,7 @@ export class StatisticsDb {
   }
 
   upsertBook(book: StatBook): Promise<number> {
-    return this.withWriteLock(() => this.upsertBookUnlocked(book));
+    return this.withAccess(() => this.upsertBookUnlocked(book));
   }
 
   private async upsertBookUnlocked(book: StatBook): Promise<number> {
@@ -144,7 +187,7 @@ export class StatisticsDb {
   }
 
   insertPageEvent(idBook: number, e: Omit<PageStatEvent, 'bookMd5'>): Promise<void> {
-    return this.withWriteLock(() => this.insertPageEventUnlocked(idBook, e));
+    return this.withAccess(() => this.insertPageEventUnlocked(idBook, e));
   }
 
   private async insertPageEventUnlocked(
@@ -161,7 +204,7 @@ export class StatisticsDb {
   }
 
   recomputeBookTotals(idBook: number): Promise<void> {
-    return this.withWriteLock(() => this.recomputeBookTotalsUnlocked(idBook));
+    return this.withAccess(() => this.recomputeBookTotalsUnlocked(idBook));
   }
 
   private async recomputeBookTotalsUnlocked(idBook: number): Promise<void> {
@@ -185,7 +228,7 @@ export class StatisticsDb {
    */
   async getMedianPageDurationSecs(idBook: number): Promise<number | null> {
     const PAGE_THRESHOLD = 5;
-    const rows = await this.db.select<{ duration: number }>(
+    const rows = await this.read<{ duration: number }>(
       `SELECT duration
          FROM page_stat_data
          WHERE id_book = ? AND duration <= ?
@@ -204,7 +247,7 @@ export class StatisticsDb {
 
   /** Load shelf paces in one query, using the same last-50 sample as book labels. */
   async getMedianPageDurationsSecs(): Promise<Record<string, number>> {
-    const rows = await this.db.select<{ md5: string; duration: number }>(
+    const rows = await this.read<{ md5: string; duration: number }>(
       `SELECT md5, duration FROM (
          SELECT b.md5, p.duration,
            ROW_NUMBER() OVER (PARTITION BY p.id_book ORDER BY p.start_time DESC, p.page DESC) AS recency
@@ -235,14 +278,14 @@ export class StatisticsDb {
    * instead of trusting SQL `localtime` to know the host's time zone.
    */
   async getQuarterHourDurations(): Promise<{ quarter: number; seconds: number }[]> {
-    return this.db.select<{ quarter: number; seconds: number }>(
+    return this.read<{ quarter: number; seconds: number }>(
       `SELECT start_time / 900 AS quarter, SUM(duration) AS seconds
        FROM page_stat_data GROUP BY quarter ORDER BY quarter`,
     );
   }
 
   async getReadingTotals(): Promise<{ seconds: number; books: number; pages: number }> {
-    const rows = await this.db.select<{ seconds: number; books: number; pages: number }>(
+    const rows = await this.read<{ seconds: number; books: number; pages: number }>(
       `SELECT COALESCE(SUM(duration), 0) AS seconds,
               COUNT(DISTINCT id_book) AS books,
               COUNT(DISTINCT id_book || '-' || page) AS pages
@@ -252,7 +295,7 @@ export class StatisticsDb {
   }
 
   async getBookByMd5(md5: string): Promise<BookRow | null> {
-    const rows = await this.db.select<BookRow>(`SELECT * FROM book WHERE md5 = ? LIMIT 1`, [md5]);
+    const rows = await this.read<BookRow>(`SELECT * FROM book WHERE md5 = ? LIMIT 1`, [md5]);
     return rows[0] ?? null;
   }
 
@@ -274,7 +317,7 @@ export class StatisticsDb {
   async getEventsForPush(
     sinceStartTime: number,
   ): Promise<{ events: PageStatEvent[]; books: StatBook[] }> {
-    const rows = await this.db.select<DatabaseRow>(
+    const rows = await this.read<DatabaseRow>(
       `SELECT b.md5 AS bookMd5, b.title AS title, b.authors AS authors,
               p.page AS page, p.start_time AS startTime, p.duration AS duration, p.total_pages AS totalPages
        FROM page_stat_data p JOIN book b ON b.id = p.id_book
@@ -309,18 +352,18 @@ export class StatisticsDb {
     isCurrent: () => boolean = () => true,
   ): Promise<void> {
     if (books.length === 0 && events.length === 0) return;
-    await this.withWriteLock(async () => {
+    await this.withLock(async () => {
       if (!isCurrent()) return;
-      // One transaction for the whole pulled batch: a single commit instead of
-      // O(rows) fsyncs, and the apply is atomic (a failed pull leaves no partial
-      // state). Critical when a fresh device backfills tens of thousands of rows.
-      await this.db.execute('BEGIN');
-      try {
+      await this.transaction(async () => {
         const idByMd5 = new Map<string, number>();
-        for (const b of books) idByMd5.set(b.bookMd5, await this.upsertBookUnlocked(b));
+        for (const b of books) {
+          if (!isCurrent()) return;
+          idByMd5.set(b.bookMd5, await this.upsertBookUnlocked(b));
+        }
         // Books referenced only by events (no metadata record) get a placeholder row.
         const touched = new Set<number>();
         for (const e of events) {
+          if (!isCurrent()) return;
           let id = idByMd5.get(e.bookMd5);
           if (id === undefined) {
             id = await this.ensureBookId(e.bookMd5);
@@ -329,17 +372,16 @@ export class StatisticsDb {
           await this.insertPageEventUnlocked(id, e);
           touched.add(id);
         }
-        for (const id of touched) await this.recomputeBookTotalsUnlocked(id);
-        await this.db.execute(isCurrent() ? 'COMMIT' : 'ROLLBACK');
-      } catch (err) {
-        await this.db.execute('ROLLBACK');
-        throw err;
-      }
+        for (const id of touched) {
+          if (!isCurrent()) return;
+          await this.recomputeBookTotalsUnlocked(id);
+        }
+      }, isCurrent);
     });
   }
 
   async getCursor(key: CursorKey): Promise<number> {
-    const rows = await this.db.select<{ value: number }>(
+    const rows = await this.read<{ value: number }>(
       `SELECT value FROM readest_stat_sync_state WHERE key = ?`,
       [key],
     );
@@ -347,7 +389,7 @@ export class StatisticsDb {
   }
 
   async setCursor(key: CursorKey, value: number): Promise<void> {
-    await this.withWriteLock(() =>
+    await this.withAccess(() =>
       this.db.execute(
         `INSERT INTO readest_stat_sync_state (key, value) VALUES (?, ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value`,

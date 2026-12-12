@@ -109,7 +109,7 @@ describe('statsSync', () => {
       const execute = connection.execute.bind(connection);
       vi.spyOn(connection, 'execute').mockImplementation(async (sql, params) => {
         const result = await execute(sql, params);
-        if (sql === 'BEGIN') {
+        if (sql.includes('INSERT INTO book')) {
           started.resolve();
           await resume.promise;
         }
