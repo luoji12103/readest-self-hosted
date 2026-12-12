@@ -235,7 +235,16 @@ export class BufferedTTSClient implements TTSClient {
     );
   };
 
-  async *speak(ssml: string, signal: AbortSignal, preload = false) {
+  bindSignal(signal: AbortSignal): AbortSignal {
+    return this.provider.bindSignal?.(signal) ?? signal;
+  }
+
+  speak(ssml: string, signal: AbortSignal, preload = false) {
+    // Generator bodies start on next(), which can already be on another server.
+    return this.#speak(ssml, this.bindSignal(signal), preload);
+  }
+
+  async *#speak(ssml: string, signal: AbortSignal, preload: boolean) {
     const { marks } = parseSSMLMarks(ssml, this.#primaryLang);
 
     if (preload) {

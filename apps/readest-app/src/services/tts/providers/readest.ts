@@ -4,6 +4,7 @@ import {
   isServerGenerationCurrent,
   type ServerGeneration,
 } from '@/services/customServerConfig';
+import { anySignal } from '@/services/reedy/runtime/abort';
 import { getReadestVoiceAPIBaseUrl } from '@/services/environment';
 import { getAccessToken, getSubscriptionPlan, isVoiceTierInPlan } from '@/utils/access';
 import { fetchWithAuth } from '@/utils/fetch';
@@ -197,7 +198,7 @@ export class ReadestVoiceProvider implements SpeechProvider {
     download: newLane('download'),
   };
   #generation: ServerGeneration | null = null;
-  readonly #watched = new WeakMap<AbortSignal, ServerGeneration>();
+  readonly #callers = new WeakMap<AbortSignal, AbortSignal>();
 
   // `events` receives tts-quota-exceeded.
   constructor(events?: EventTarget) {
@@ -241,6 +242,7 @@ export class ReadestVoiceProvider implements SpeechProvider {
     signal: AbortSignal,
     options?: PrefetchOptions,
   ): Promise<SpeechSynthesisResult> {
+    signal = this.bindSignal(signal);
     if (!this.#acceptCaller(signal)) return Promise.reject(abortError());
     if (this.#quotaExhausted()) {
       this.#noticeQuota();
@@ -282,6 +284,7 @@ export class ReadestVoiceProvider implements SpeechProvider {
     signal: AbortSignal,
     options?: PrefetchOptions,
   ): void {
+    signal = this.bindSignal(signal);
     if (!this.#acceptCaller(signal) || this.#quotaExhausted()) return;
     const background = lane === 'listen' && !!options?.background;
     const onDelivered = options?.onDelivered;
@@ -326,16 +329,35 @@ export class ReadestVoiceProvider implements SpeechProvider {
 
   // Both lanes and their retries belong to one server. An outer playback retry
   // can reuse a caller signal after a switch; only a new caller can start on B.
+  bindSignal(signal: AbortSignal): AbortSignal {
+    const existing = this.#callers.get(signal);
+    if (existing || signal.aborted) return existing ?? signal;
+    const server = getServerGeneration().signal;
+    if (server.aborted) return server;
+    const bound =
+      typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([signal, server])
+        : this.#combineSignals(signal, server);
+    this.#callers.set(signal, bound);
+    this.#callers.set(bound, bound);
+    bound.addEventListener('abort', () => this.#onAbort(bound), { once: true });
+    return bound;
+  }
+
+  // Older WebViews lack AbortSignal.any. Release the server listener as soon
+  // as this paragraph ends rather than retaining every paragraph until switch.
+  #combineSignals(caller: AbortSignal, server: AbortSignal): AbortSignal {
+    const { signal, cleanup } = anySignal(caller, server);
+    signal.addEventListener('abort', cleanup, { once: true });
+    return signal;
+  }
+
   #acceptCaller(signal: AbortSignal) {
-    const generation = this.#watched.get(signal) ?? getServerGeneration();
+    const generation = getServerGeneration();
     if (signal.aborted || !isServerGenerationCurrent(generation)) return false;
     if (!this.#generation) {
       this.#generation = generation;
       generation.signal.addEventListener('abort', this.#clearRequests, { once: true });
-    }
-    if (!this.#watched.has(signal)) {
-      this.#watched.set(signal, generation);
-      signal.addEventListener('abort', () => this.#onAbort(signal), { once: true });
     }
     return true;
   }

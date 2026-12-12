@@ -77,6 +77,9 @@ export interface SpeechProvider {
   // (its voices render disabled in the picker).
   init(): Promise<boolean>;
   getAllVoices(): Promise<TTSVoice[]>;
+  // Bind the caller before voice or cache lookups can suspend the operation.
+  // Reusing a caller for lookahead or retries keeps its original lifetime.
+  bindSignal?(signal: AbortSignal): AbortSignal;
   // `options.background`: a cache fill for a background prefetch; nobody is
   // listening for it yet, so a windowed provider keeps it at preload priority.
   synthesize(

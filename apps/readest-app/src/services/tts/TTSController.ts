@@ -1651,13 +1651,24 @@ export class TTSController extends EventTarget {
     }
   }
 
+  // Preloads span automatic paragraph handovers. Only an explicit playback
+  // request may start a new session after the provider has withdrawn this one.
+  #playbackSignal(fresh = false): AbortSignal {
+    const { signal } = this.#preloadAbort;
+    const bound = this.ttsClient.bindSignal?.(signal) ?? signal;
+    if (!fresh || !bound.aborted) return bound;
+    this.#withdrawPreloads();
+    return this.#playbackSignal();
+  }
+
   async preloadSSML(ssml: string | undefined, signal: AbortSignal) {
-    if (!ssml) return;
+    if (!ssml || signal.aborted) return;
     const iter = await this.ttsClient.speak(ssml, signal, true);
     for await (const _ of iter);
   }
 
   async preloadNextSSML(count: number = 4) {
+    const signal = this.#playbackSignal();
     const tts = this.#getTts();
     if (!tts) return;
     // A windowed engine takes preloads as hints it batches on a GPU worker that
@@ -1732,13 +1743,13 @@ export class TTSController extends EventTarget {
 
     const ssmls: string[] = [];
     for (const raw of rawSsmls) {
+      if (signal.aborted) return;
       const ssml = await this.#preprocessSSML(raw);
       if (!ssml) break;
       ssmls.push(ssml);
     }
     // In reading order, one after another: a windowed provider queues preloads
     // as they arrive, so the paragraph read next must reach it first.
-    const { signal } = this.#preloadAbort;
     for (const ssml of ssmls) {
       await this.preloadSSML(ssml, signal);
     }
@@ -1828,14 +1839,17 @@ export class TTSController extends EventTarget {
   }
 
   async #speak(ssml: string | undefined | Promise<string>, oneTime = false) {
+    const playback = this.#playbackSignal();
+    if (playback.aborted) return;
     // A handover, not a stop: this clears the previous utterance so the next one
     // can start. Recorded narration stays rolling through it, because the next
     // utterance is the same recording playing on.
     await this.stop(true);
+    if (playback.aborted) return;
     this.#terminated = false;
     const abortController = new AbortController();
     this.#currentSpeakAbortController = abortController;
-    const { signal } = abortController;
+    const signal = this.ttsClient.bindSignal?.(abortController.signal) ?? abortController.signal;
 
     this.#currentSpeakPromise = new Promise(async (resolve, reject) => {
       try {
@@ -1845,6 +1859,15 @@ export class TTSController extends EventTarget {
         this.#syncAudioKeepAlive();
 
         signal.addEventListener('abort', () => {
+          if (
+            !abortController.signal.aborted &&
+            this.#currentSpeakAbortController === abortController
+          ) {
+            // The provider ended this session (server switch), not a handover.
+            this.#awaitingAudio = false;
+            this.state = 'stopped';
+            this.#terminate('ended');
+          }
           resolve();
         });
 
@@ -2148,7 +2171,9 @@ export class TTSController extends EventTarget {
   }
 
   async speak(ssml: string | Promise<string>, oneTime = false, oneTimeCallback?: () => void) {
+    const playback = this.#playbackSignal(true);
     await this.initViewTTS();
+    if (playback.aborted) return;
     this.#speak(ssml, oneTime)
       .then(() => {
         if (oneTime && oneTimeCallback) {
@@ -2168,7 +2193,9 @@ export class TTSController extends EventTarget {
   }
 
   async start() {
+    const playback = this.#playbackSignal(true);
     await this.initViewTTS();
+    if (playback.aborted) return;
     // Always resume from the current list position instead of calling tts.start().
     // tts.start() resets the TTS list to position 0 (section beginning), which is
     // wrong when state transiently becomes 'stopped' during forward()/backward()
