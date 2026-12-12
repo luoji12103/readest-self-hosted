@@ -1,3 +1,4 @@
+import { pendingBookImports } from './bookImportChanges';
 import { withLibraryLock } from './libraryLock';
 import { SystemSettings } from '@/types/settings';
 import { FileSystem, AppPlatform, BaseDir, OsPlatform } from '@/types/system';
@@ -1090,6 +1091,7 @@ export async function importBook(
     // failure must leave the library pointing at the new hash, not roll it back
     // to a directory whose retirement may already have started.
     if (staged && !staged.isCurrent()) return null;
+    const restored = rollbackSnapshot?.deletedAt && !transient ? rollbackSnapshot : undefined;
     matchedBook = undefined;
     rollbackSnapshot = undefined;
     if (retiredTombstone) {
@@ -1198,7 +1200,14 @@ export async function importBook(
     // still points into the directory this import just retired.
     if (existingBook) existingBook.coverImageUrl = book.coverImageUrl;
 
-    return existingBook || book;
+    const survivor = existingBook || book;
+    if (!staged && (retiredTombstone || mergeResult || restored)) {
+      const previous = pendingBookImports.get(survivor);
+      const retired = [...(previous?.retired ?? []), ...(mergeResult?.duplicates ?? [])];
+      if (retiredTombstone) retired.push(retiredTombstone);
+      pendingBookImports.set(survivor, { retired, restored: restored ?? previous?.restored });
+    }
+    return survivor;
   } catch (error) {
     if (matchedBook && rollbackSnapshot) {
       const target = matchedBook as unknown as Record<string, unknown>;

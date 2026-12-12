@@ -1,6 +1,7 @@
 import { FileSystem, SaveLibraryBooksOptions } from '@/types/system';
 import { Book } from '@/types/book';
-import { getBookChangedAt, getLibraryFilename } from '@/utils/book';
+import { getLibraryFilename } from '@/utils/book';
+import { pendingBookImports } from './bookImportChanges';
 import { withLibraryLock } from './libraryLock';
 import { safeLoadJSON, safeSaveJSON } from './persistence';
 
@@ -38,6 +39,19 @@ export async function loadLibraryBooks(
   return books;
 }
 
+function sameVersion(stored?: Book, before?: Book): boolean {
+  if (!stored || !before) return stored === before;
+  return (
+    stored.hash === before.hash &&
+    (stored.deletedAt ?? null) === (before.deletedAt ?? null) &&
+    (stored.updatedAt ?? stored.lastUpdated) === before.updatedAt &&
+    stored.groupUpdatedAt === before.groupUpdatedAt &&
+    stored.metadataUpdatedAt === before.metadataUpdatedAt &&
+    stored.coverUpdatedAt === before.coverUpdatedAt &&
+    stored.readingStatusUpdatedAt === before.readingStatusUpdatedAt
+  );
+}
+
 export async function saveLibraryBooks(
   fs: FileSystem,
   books: Book[],
@@ -46,14 +60,20 @@ export async function saveLibraryBooks(
   const changed = options?.changedHashes;
   const rows =
     changed && !options?.replace ? books.filter((book) => changed.has(book.hash)) : books;
+  const imports = rows.map((book) => pendingBookImports.get(book));
   const incoming = rows.map(({ coverImageUrl: _coverImageUrl, ...rest }) => rest);
 
   const filename = getLibraryFilename();
   await withLibraryLock(filename, async () => {
     const check = options?.assertCurrent;
     check?.();
+    const existing =
+      options?.replace && !check
+        ? []
+        : await safeLoadJSON<Book[]>(fs, filename, 'Books', [], check);
+    const guard = check && { assertCurrent: check, previous: existing };
     if (options?.replace) {
-      await safeSaveJSON(fs, filename, 'Books', incoming, check);
+      await safeSaveJSON(fs, filename, 'Books', incoming, guard);
       return;
     }
 
@@ -63,26 +83,32 @@ export async function saveLibraryBooks(
     // This stops a stale or partially-loaded in-memory library (e.g. the
     // cold-start "Open with" race) from wiping library.json. Deliberate removals
     // must go through `{ replace: true }`.
-    const existing = await safeLoadJSON<Book[]>(fs, filename, 'Books', [], check);
     const merged = new Map<string, Book>();
     for (const book of existing) merged.set(book.hash, book);
-    for (const book of incoming) {
+    for (const [index, book] of incoming.entries()) {
       const stored = merged.get(book.hash);
-      if (stored && options?.original) {
-        const before = options.original.get(book.hash);
-        if (
-          !before ||
-          getBookChangedAt(stored) > getBookChangedAt(before) ||
-          (stored.deletedAt ?? null) !== (before.deletedAt ?? null)
-        ) {
-          throw new Error('Library changed during inbox import');
-        }
+      const before = options?.original?.get(book.hash);
+      if (options?.original && !sameVersion(stored, before)) {
+        throw new Error('Library changed during import');
       }
-      // An unrelated save from a still-open reader can contain the pre-import
-      // shelf. Only a newer edit/reimport may revive a retired hash.
-      if (stored?.deletedAt && !book.deletedAt && stored.deletedAt > book.updatedAt) continue;
+      // Progress saves can be newer than a deletion. Only an import or sync
+      // that observed this exact tombstone may deliberately replace it.
+      const syncRestore = options?.restored?.get(book.hash);
+      if (syncRestore && !sameVersion(stored, syncRestore)) {
+        throw new Error('Library changed during sync');
+      }
+      const restored = imports[index]?.restored ?? syncRestore;
+      if (stored?.deletedAt && !book.deletedAt && !before?.deletedAt) {
+        if (!restored && !imports[index] && !options?.requirePersisted) continue;
+        if (!sameVersion(stored, restored))
+          throw new Error('Library changed during book restoration');
+      }
       merged.set(book.hash, book);
     }
-    await safeSaveJSON(fs, filename, 'Books', Array.from(merged.values()), check);
+    await safeSaveJSON(fs, filename, 'Books', Array.from(merged.values()), guard);
   });
+  for (const [index, book] of rows.entries()) {
+    if (imports[index] && pendingBookImports.get(book) === imports[index])
+      pendingBookImports.delete(book);
+  }
 }

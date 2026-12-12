@@ -329,7 +329,12 @@ export const syncAbsServer = async (appService: AppService, server: ABSServer): 
   }
 
   const merged = new Map(library.map((book) => [book.hash, book]));
-  for (const book of upserts) merged.set(book.hash, book);
+  const restored = new Map<string, Book>();
+  for (const book of upserts) {
+    const previous = merged.get(book.hash);
+    if (previous?.deletedAt) restored.set(book.hash, previous);
+    merged.set(book.hash, book);
+  }
   for (const hash of tombstoneHashes) {
     const existing = merged.get(hash);
     if (existing) merged.set(hash, { ...existing, deletedAt: now });
@@ -337,7 +342,8 @@ export const syncAbsServer = async (appService: AppService, server: ABSServer): 
   const newLibrary = Array.from(merged.values());
 
   useLibraryStore.getState().setLibrary(newLibrary);
-  await appService.saveLibraryBooks(newLibrary);
+  if (restored.size) await appService.saveLibraryBooks(newLibrary, { restored });
+  else await appService.saveLibraryBooks(newLibrary);
 
   useABSServerStore.getState().updateServer(server.id, { lastSyncedAt: now });
   await useABSServerStore.getState().saveABSServers(toEnvConfig(appService));

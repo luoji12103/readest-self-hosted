@@ -55,27 +55,38 @@ export async function safeLoadJSON<T>(
 }
 
 /**
- * Safely saves a JSON file with atomic write using backup strategy.
- * Strategy: write to backup first, then to main file.
- * This ensures at least one valid copy exists at all times.
+ * A cancellable save must never expose a proposed value through backup
+ * recovery. Keep the last committed value there until the main write succeeds.
  */
 export async function safeSaveJSON(
   fs: FileSystem,
   filename: string,
   base: BaseDir,
   data: unknown,
-  assertCurrent?: () => void,
+  guard?: { assertCurrent: () => void; previous: unknown },
 ): Promise<void> {
   const backupFilename = `${filename}.bak`;
   const jsonData = JSON.stringify(data);
 
   for (const path of [backupFilename, filename]) {
-    assertCurrent?.();
+    guard?.assertCurrent();
     try {
-      await fs.writeFile(path, base, jsonData);
+      const content = guard && path === backupFilename ? JSON.stringify(guard.previous) : jsonData;
+      await fs.writeFile(path, base, content);
     } catch (error) {
       console.error(`Failed to save ${filename}:`, error);
       throw new Error(`Failed to save ${filename}: ${error}`);
+    }
+  }
+
+  if (guard) {
+    // The main file is committed. A failed refresh cannot undo it or turn
+    // this into a failed import after other windows can see the new shelf.
+    try {
+      guard.assertCurrent();
+      await fs.writeFile(backupFilename, base, jsonData);
+    } catch (error) {
+      console.warn(`Could not refresh committed backup for ${filename}:`, error);
     }
   }
 }

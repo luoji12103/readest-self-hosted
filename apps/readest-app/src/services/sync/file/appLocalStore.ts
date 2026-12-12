@@ -172,7 +172,13 @@ export const createAppLocalStore = ({
         existingIndex >= 0
           ? [...library.slice(0, existingIndex), book, ...library.slice(existingIndex + 1)]
           : [...library, book];
-      await appService.saveLibraryBooks(newLibrary);
+      if (existingIndex >= 0) {
+        await appService.saveLibraryBooks(newLibrary, {
+          restored: new Map([[book.hash, library[existingIndex]!]]),
+        });
+      } else {
+        await appService.saveLibraryBooks(newLibrary);
+      }
       // Update the store last so subscribers re-render against a library that's
       // already persisted on disk.
       useLibraryStore.getState().setLibrary(newLibrary);

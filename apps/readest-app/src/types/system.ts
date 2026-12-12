@@ -83,8 +83,10 @@ export interface SaveLibraryBooksOptions {
   changedHashes?: ReadonlySet<string>;
   /** Recheck the source generation and rows immediately before each file write. */
   assertCurrent?: () => void;
-  /** Rows used to prepare an inbox replacement before asynchronous parsing. */
+  /** Rows used to prepare an explicit import or resubscription. */
   original?: ReadonlyMap<string, Book>;
+  /** Tombstones intentionally restored by the sync provider, keyed by hash. */
+  restored?: ReadonlyMap<string, Book>;
   /** Propagate Android storage permission denial when cleanup depends on a durable index. */
   requirePersisted?: boolean;
   /**

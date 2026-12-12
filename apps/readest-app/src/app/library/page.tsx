@@ -692,7 +692,15 @@ const LibraryPageContent = ({ searchParams }: { searchParams: ReadonlyURLSearchP
     if (appService) {
       book.coverImageUrl = await ensureFeedBookCover(appService, book);
     }
-    await useLibraryStore.getState().updateBooks(envConfig, [book]);
+    const state = useLibraryStore.getState();
+    const previous = state.getBookByHash(book.hash);
+    await state.updateBooks(
+      envConfig,
+      [book],
+      previous?.deletedAt
+        ? { requirePersisted: true, original: new Map([[book.hash, previous]]) }
+        : undefined,
+    );
     eventDispatcher.dispatch('toast', {
       type: 'success',
       message: _('Subscribed to "{{title}}"', { title: book.title }),

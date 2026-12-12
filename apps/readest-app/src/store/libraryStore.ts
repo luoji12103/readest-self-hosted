@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { pendingBookImports } from '@/services/bookImportChanges';
 import { Book, BookGroupType, ReadingStatus } from '@/types/book';
 import { EnvConfigType, isTauriAppPlatform } from '@/services/environment';
 import { BOOK_UNGROUPED_NAME } from '@/services/constants';
@@ -210,13 +211,20 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     // Rebase even after a successful write: a different book may have been
     // edited or added while the filesystem was busy.
     const latest = new Map(get().library.map((book) => [book.hash, book]));
-    for (const book of books) latest.set(book.hash, book);
+    const changes = new Map<string, Book>();
+    for (const book of books) {
+      for (const retired of pendingBookImports.get(book)?.retired ?? []) {
+        if (retired.deletedAt) changes.set(retired.hash, retired);
+      }
+      changes.set(book.hash, book);
+    }
+    for (const [hash, book] of changes) latest.set(hash, book);
     const newLibrary = [...latest.values()];
     get().setLibrary(newLibrary);
     if (!options?.skipSave && !options?.requirePersisted) {
       const appService = await envConfig.getAppService();
       await appService.saveLibraryBooks(newLibrary, {
-        changedHashes: new Set(books.map((book) => book.hash)),
+        changedHashes: new Set(changes.keys()),
       });
     }
   },
