@@ -328,10 +328,10 @@ export const useBooksSync = () => {
       if (!isServerGenerationCurrent(generation)) return;
     }
 
+    // setLibrary retains this array and builds indexes from it. Keep it private
+    // until every cover is ready, so a late batch can't mutate a published shelf.
     const updatedLibrary = await Promise.all(liveLibrary.map(processOldBook));
     if (!isServerGenerationCurrent(generation)) return;
-    setLibrary(updatedLibrary);
-    appService?.saveLibraryBooks(updatedLibrary);
 
     const bookHashesInLibrary = new Set(updatedLibrary.map((book) => book.hash));
     // `uploadedAt` gates adoption so a peer never shelves a book whose file it
@@ -370,7 +370,7 @@ export const useBooksSync = () => {
         newBook.primaryLanguage = getPrimaryLanguage(newBook.metadata.language);
       }
       newBook.syncedAt = Date.now();
-      updatedLibrary.push(newBook);
+      return newBook;
     };
 
     if (newBooks.length > 0) {
@@ -379,18 +379,20 @@ export const useBooksSync = () => {
     try {
       const batchSize = 10;
       for (let i = 0; i < newBooks.length; i += batchSize) {
-        const batch = newBooks.slice(i, i + batchSize);
+        const batch = newBooks.slice(i, i + batchSize).map((book) => ({ ...book }));
         await appService?.downloadBookCovers(batch).catch((error) => {
           console.warn('Cover download failed; continuing library sync:', error);
         });
         if (!isServerGenerationCurrent(generation)) return;
-        await Promise.all(batch.map(processNewBook));
+        const processed = await Promise.all(batch.map(processNewBook));
         if (!isServerGenerationCurrent(generation)) return;
+        updatedLibrary.push(...processed);
         const progress = Math.min((i + batchSize) / newBooks.length, 1);
         setSyncProgress(progress);
-        setLibrary([...updatedLibrary]);
-        appService?.saveLibraryBooks(updatedLibrary);
       }
+      if (!isServerGenerationCurrent(generation)) return;
+      setLibrary(updatedLibrary);
+      appService?.saveLibraryBooks(updatedLibrary);
     } catch (err) {
       console.error('Error updating new books:', err);
     } finally {

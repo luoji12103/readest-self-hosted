@@ -104,7 +104,7 @@ beforeEach(() => {
   useLibraryStore.setState({ library: [], libraryLoaded: true, isSyncing: false });
 });
 
-describe('useBooksSync cover download failures', () => {
+describe('useBooksSync cover handling', () => {
   const makeBook = (overrides: Partial<Book> = {}): Book =>
     ({
       hash: 'book-1',
@@ -116,6 +116,39 @@ describe('useBooksSync cover download failures', () => {
       uploadedAt: 100,
       ...overrides,
     }) as Book;
+
+  it('does not publish a book whose cover finishes after switching servers', async () => {
+    const { getServerGeneration, saveCustomServerConfig, clearCustomServerConfig } = await import(
+      '@/services/customServerConfig'
+    );
+    vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
+    const generation = getServerGeneration();
+    const cover = Promise.withResolvers<string>();
+    appService.generateCoverImageUrl.mockReturnValueOnce(cover.promise);
+    useLibraryStore.getState().setLibrary([makeBook({ hash: 'local' })]);
+    syncState.syncedBooks = [makeBook({ hash: 'from-a' })];
+    const { unmount } = renderHook(() => useBooksSync());
+    try {
+      await waitFor(() => expect(appService.generateCoverImageUrl).toHaveBeenCalledOnce());
+      syncState.syncedBooks = null;
+      const url = 'https://b.example.test';
+      act(() => saveCustomServerConfig({ serverBaseUrl: url, apiBaseUrl: url, fetchedAt: 1 }));
+      expect(generation.signal.aborted).toBe(true);
+      await act(async () => {
+        cover.resolve('blob:from-a');
+        await cover.promise;
+      });
+      const { library, visibleLibrary, hashIndex } = useLibraryStore.getState();
+      expect(library.map((book) => book.hash)).toEqual(['local']);
+      expect(visibleLibrary).toEqual(library);
+      expect([...hashIndex.keys()]).toEqual(['local']);
+      expect(appService.saveLibraryBooks).not.toHaveBeenCalled();
+    } finally {
+      unmount();
+      clearCustomServerConfig();
+      vi.unstubAllEnvs();
+    }
+  });
 
   it('merges metadata despite a failed cover refresh and retries the cover on the next sync', async () => {
     useLibraryStore.setState({
@@ -161,7 +194,7 @@ describe('useBooksSync cover download failures', () => {
     expect(useLibraryStore.getState().library[0]?.hash).toBe('book-1');
     expect(useLibraryStore.getState().library[0]?.coverDownloadedAt).toBeFalsy();
     expect(useLibraryStore.getState().isSyncing).toBe(false);
-    expect(appService.saveLibraryBooks).toHaveBeenCalled();
+    expect(appService.saveLibraryBooks).toHaveBeenCalledOnce();
     expect(appService.downloadBookCovers).toHaveBeenCalledTimes(2);
   });
 });
