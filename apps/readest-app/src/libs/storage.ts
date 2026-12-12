@@ -1,3 +1,5 @@
+import { rename } from '@tauri-apps/plugin-fs';
+import { v4 as uuidv4 } from 'uuid';
 import { getAPIBaseUrl, isWebAppPlatform } from '@/services/environment';
 import { AppService } from '@/types/system';
 import {
@@ -221,18 +223,34 @@ export const downloadFile = async ({
       if (generation) assertCurrentServer(generation);
       await appService.writeFile(dst, 'None', data);
       return responseHeaders;
-    } else {
+    }
+
+    // Native transfers can outlive their server. Stage each cloud request in the same
+    // directory so even overlapping downloads can only publish their own completed file.
+    const dir = dst.slice(0, Math.max(dst.lastIndexOf('/'), dst.lastIndexOf('\\')) + 1);
+    const target = generation ? `${dir}.readest-${uuidv4()}.part` : dst;
+    try {
       const responseHeaders = await tauriDownload(
         downloadUrl,
-        dst,
+        target,
         onProgress,
         headers,
         undefined,
         singleThreaded,
         skipSslVerification,
       );
-      if (generation) assertCurrentServer(generation);
+      if (generation) {
+        assertCurrentServer(generation);
+        await rename(target, dst);
+      }
       return responseHeaders;
+    } catch (error) {
+      if (generation) {
+        await appService.deleteFile(target, 'None').catch((cleanupError) => {
+          console.warn('Failed to remove staged cloud download:', cleanupError);
+        });
+      }
+      throw error;
     }
   } catch (error) {
     console.error(`File '${dst}' download failed:`, error);
