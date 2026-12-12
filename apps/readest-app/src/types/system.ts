@@ -85,7 +85,7 @@ export interface SaveLibraryBooksOptions {
   assertCurrent?: () => void;
   /** Rows used to prepare an explicit import or resubscription. */
   original?: ReadonlyMap<string, Book>;
-  /** Tombstones intentionally restored by the sync provider, keyed by hash. */
+  /** Original tombstones intentionally restored from a backup or sync provider. */
   restored?: ReadonlyMap<string, Book>;
   /** Propagate Android storage permission denial when cleanup depends on a durable index. */
   requirePersisted?: boolean;
