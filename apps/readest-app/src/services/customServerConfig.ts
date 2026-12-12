@@ -33,6 +33,7 @@ interface StorageAdapter {
 }
 
 export type CustomServerConfigErrorCode =
+  | 'save-failed'
   | 'invalid-url'
   | 'insecure-http'
   | 'server-not-reachable'
@@ -693,23 +694,19 @@ const notify = <A extends unknown[]>(listeners: Set<(...args: A) => void>, ...ar
   }
 };
 
-const applyServerConfig = (next: StoredServerConfig, raw: string | null, write?: () => void) => {
+const applyServerConfig = (next: StoredServerConfig, raw: string | null, external = true) => {
   const changing = !hasSameActivation(getActiveServerConfig(), next);
   if (changing) {
     generationController.abort();
-    notify(beforeSwitchListeners, { external: !write });
+    notify(beforeSwitchListeners, { external });
     notify(switchCleanupListeners);
   }
-  try {
-    write?.();
-    activeRawConfig = raw;
-    activeServerConfig = next;
-  } finally {
-    if (changing) {
-      generationController = new AbortController();
-      serverGeneration = undefined;
-      notify(switchListeners);
-    }
+  activeRawConfig = raw;
+  activeServerConfig = next;
+  if (changing) {
+    generationController = new AbortController();
+    serverGeneration = undefined;
+    notify(switchListeners);
   }
 };
 
@@ -733,10 +730,17 @@ const setCustomServerConfig = (config: CustomServerConfig | null) => {
   if (!config && !changing) return;
   // Persist the activation with the config in one write, including on reset to the default.
   const raw = JSON.stringify({ ...config, authStorageId });
-  const storage = getStorageAdapter();
-  applyServerConfig({ config, authStorageId }, raw, () => {
-    storage?.setItem(CUSTOM_SERVER_CONFIG_KEY, raw);
-  });
+  // Retire the old client only after the write succeeds. Cleanup still sees its cached config.
+  try {
+    const storage = getStorageAdapter();
+    if (!storage) throw new Error('Storage unavailable');
+    storage.setItem(CUSTOM_SERVER_CONFIG_KEY, raw);
+  } catch (cause) {
+    const error = new CustomServerConfigError('save-failed', 'Failed to save server settings');
+    error.cause = cause;
+    throw error;
+  }
+  applyServerConfig({ config, authStorageId }, raw, false);
 };
 
 export const saveCustomServerConfig = (config: CustomServerConfig) => setCustomServerConfig(config);

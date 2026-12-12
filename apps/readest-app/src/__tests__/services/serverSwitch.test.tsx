@@ -6,6 +6,8 @@ import { SyncClient } from '@/libs/sync';
 import { getAppAuthStorageKey } from '@/services/appAuthStorage';
 import {
   getCustomServerConfigStorageKey,
+  getServerGeneration,
+  subscribeServerSwitchCleanup,
   loadCustomServerConfig,
 } from '@/services/customServerConfig';
 import { getAPIBaseUrl } from '@/services/environment';
@@ -349,6 +351,43 @@ afterEach(async () => {
 });
 
 describe('authenticated server switching between two origins', () => {
+  it('keeps A signed in and reports a failed save when storage rejects B', async () => {
+    mountApp();
+    const client = await signIn(a);
+    const generation = getServerGeneration();
+    const setItem = Storage.prototype.setItem;
+    const signOut = vi.spyOn(client.auth, 'signOut');
+    const writes = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      key,
+      value,
+    ) {
+      if (key === getCustomServerConfigStorageKey()) {
+        throw new DOMException('Storage full', 'QuotaExceededError');
+      }
+      setItem.call(this, key, value);
+    });
+    fireEvent.change(screen.getByLabelText('Server URL'), { target: { value: b.api } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() =>
+      expect(writes).toHaveBeenCalledWith(
+        getCustomServerConfigStorageKey(),
+        expect.stringContaining(b.api),
+      ),
+    );
+    expect(generation.signal.aborted).toBe(false);
+    expect(getServerGeneration()).toBe(generation);
+    expect(getAPIBaseUrl()).toBe(`${a.api}/api`);
+    expect(getSupabaseClient()).toBe(client);
+    expect(signOut).not.toHaveBeenCalled();
+    expectAccount(a);
+    expect((await client.auth.getSession()).data.session?.access_token).toBe(
+      a.session.access_token,
+    );
+    expect(screen.getAllByText('Failed to save server settings').length).toBeGreaterThan(0);
+    expect(screen.queryByText('Server saved. Please sign in again.')).toBeNull();
+  });
+
   it('saves and resets through settings, rebinding auth and realtime and discarding late A work', async () => {
     const oldClient = getSupabaseClient();
     const authSubscribe = vi.spyOn(oldClient.auth, 'onAuthStateChange');
@@ -395,28 +434,26 @@ describe('authenticated server switching between two origins', () => {
 
     const signOut = vi.spyOn(oldClient.auth, 'signOut');
     const beforePublish: unknown[] = [];
-    const setItem = Storage.prototype.setItem;
-    const watchConfig = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
-      this: Storage,
-      key: string,
-      value: string,
-    ) {
-      if (this === localStorage && key === getCustomServerConfigStorageKey()) {
-        beforePublish.push({
-          api: getAPIBaseUrl(),
-          authUnsubscribed: unsubscribe.mock.calls.length,
-          socket: realtimeA.socket.readyState,
-          logout: [...signOut.mock.calls],
-          session: localStorage.getItem('token'),
-          cancelled: [oldPullSignal?.aborted, oldAuthSignal?.aborted],
-        });
-      }
-      setItem.call(this, key, value);
+    const stopWatching = subscribeServerSwitchCleanup(() => {
+      beforePublish.push({
+        persisted: JSON.parse(localStorage.getItem(getCustomServerConfigStorageKey()) ?? 'null')
+          ?.serverBaseUrl,
+        api: getAPIBaseUrl(),
+        authUnsubscribed: unsubscribe.mock.calls.length,
+        socket: realtimeA.socket.readyState,
+        logout: [...signOut.mock.calls],
+        session: localStorage.getItem('token'),
+        cancelled: [oldPullSignal?.aborted, oldAuthSignal?.aborted],
+      });
     });
-    await saveB();
-    watchConfig.mockRestore();
+    try {
+      await saveB();
+    } finally {
+      stopWatching();
+    }
     expect(beforePublish).toEqual([
       {
+        persisted: b.api,
         api: `${a.api}/api`,
         authUnsubscribed: 1,
         socket: Socket.CLOSED,

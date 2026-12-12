@@ -47,6 +47,8 @@ const getHost = (url: string | undefined, translate: (key: string) => string) =>
 const getErrorMessage = (error: unknown, translate: (key: string) => string) => {
   if (error instanceof CustomServerConfigError) {
     switch (error.code) {
+      case 'save-failed':
+        return translate('Failed to save server settings');
       case 'server-not-reachable':
         return translate('Server not reachable');
       case 'manual-config-required':
