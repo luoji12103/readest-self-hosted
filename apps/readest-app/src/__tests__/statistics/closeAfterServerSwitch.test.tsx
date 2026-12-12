@@ -35,7 +35,7 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 
-async function signIn(id: string) {
+function selectServer(id: string) {
   const api = `https://${id}.example.test`;
   saveCustomServerConfig({
     serverBaseUrl: api,
@@ -44,6 +44,10 @@ async function signIn(id: string) {
     supabaseAnonKey: `sb_publishable_key_${id}`,
     fetchedAt: 1,
   });
+}
+
+async function signIn(id: string) {
+  selectServer(id);
   const { error } = await getSupabaseClient().auth.signInWithPassword({
     email: 'test@example.test',
     password: 'sample',
@@ -52,9 +56,14 @@ async function signIn(id: string) {
 }
 
 it.each([
-  false,
-  true,
-])('does not replay acknowledged history on close (new page: %s)', async (newPage) => {
+  { late: false, newPage: false },
+  { late: false, newPage: true },
+  { late: true, newPage: false },
+  { late: true, newPage: true },
+])('keeps A history off B on close (late response: $late, new page: $newPage)', async ({
+  late,
+  newPage,
+}) => {
   vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
   const { settings } = useSettingsStore.getState();
   useSettingsStore.setState({
@@ -66,6 +75,8 @@ it.each([
   });
   const connection = await NodeDatabaseService.open(':memory:');
   const posts: { url: string; auth: string | null; body: SyncData }[] = [];
+  const accepted = Promise.withResolvers<void>();
+  const complete = Promise.withResolvers<void>();
   const pulls: string[] = [];
   vi.stubGlobal('fetch', async (input: RequestInfo, init: RequestInit) => {
     const req = new Request(input, init);
@@ -99,6 +110,10 @@ it.each([
       });
     }
     posts.push({ url: req.url, auth: req.headers.get('authorization'), body: await req.json() });
+    if (late && posts.length === 1) {
+      accepted.resolve();
+      await complete.promise;
+    }
     return Response.json({});
   });
   try {
@@ -106,8 +121,17 @@ it.each([
     const stats = StatisticsDb.from(connection);
     await signIn('a');
     await sync.pullStats(stats, new SyncClient());
-    await sync.pushStats(stats, new SyncClient());
-    await sync.pushStats(stats, new SyncClient());
+    const first = sync.pushStats(stats, new SyncClient());
+    if (late) {
+      await accepted.promise;
+      selectServer('b');
+      complete.resolve();
+      await expect(first).rejects.toMatchObject({ name: 'AbortError' });
+      expect(await stats.getCursor('push')).toBe(0);
+    } else {
+      await first;
+      await sync.pushStats(stats, new SyncClient());
+    }
     expect(posts).toHaveLength(1);
     expect(posts[0]).toMatchObject({
       auth: 'Bearer session-a',
@@ -146,7 +170,18 @@ it.each([
         : [],
     );
     expect((await stats.getBookByMd5('A-secret'))?.total_read_time).toBe(5);
+    if (late) {
+      // A has a fresh activation. Even B's newer acknowledgment must not hide A's retry.
+      const beforeRetry = posts.length;
+      await signIn('a');
+      const reopened = StatisticsDb.from(connection);
+      await sync.pushStats(reopened, new SyncClient());
+      await sync.pushStats(reopened, new SyncClient());
+      expect(posts.slice(beforeRetry)).toEqual([posts[0]]);
+      expect(await reopened.getCursor('push')).toBe(newPage ? 200 : 100);
+    }
   } finally {
+    complete.resolve();
     useSettingsStore.setState({ settings });
     await connection.close();
   }

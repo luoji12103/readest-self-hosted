@@ -23,9 +23,14 @@ type CursorKey =
   | 'bookorbit-push'
   | `grimmory-push:${string}`;
 
+type PushData = { events: PageStatEvent[]; books: StatBook[] };
+
 // Readest caps one page visit at this, so a longer event spans several pages
 // (a CrossPoint session recorded in whole percents) and says nothing about pace.
 const MAX_PAGE_SECONDS = DEFAULT_STATS_TRACKING_CONFIG.maxEventSeconds;
+
+const PUSH_CURSOR = `SELECT MAX(value) AS value FROM readest_stat_sync_state
+                     WHERE key = 'push' OR key GLOB 'readest:*:push'`;
 
 /**
  * Per-tab singleton open promise. OPFS permits only ONE access handle per file
@@ -50,7 +55,7 @@ function bindLifecycle(): void {
 }
 
 type Statements = Pick<DatabaseService, 'select'> & {
-  execute(sql: string, params: (number | string)[]): Promise<unknown>;
+  execute(sql: string, params: (number | string)[], isCurrent?: () => boolean): Promise<unknown>;
 };
 
 async function waitForConnection<T>(acquire: () => Promise<T>): Promise<T> {
@@ -90,14 +95,16 @@ function localStatements(db: DatabaseService): Statements {
         if (rows.length || before === (await changes())) return rows;
       }
     },
-    execute(sql, params) {
+    execute(sql, params, isCurrent) {
       // batch has no bind API. Only these fixed SQL templates use '?' slots.
       let i = 0;
       const statement = sql.replaceAll('?', () => {
         const value = params[i++]!;
         return typeof value === 'number' ? String(value) : `'${value.replaceAll("'", "''")}'`;
       });
-      return waitForConnection(() => db.batch([statement]));
+      return waitForConnection(async () => {
+        if (!isCurrent || isCurrent()) await db.batch([statement]);
+      });
     },
   };
 }
@@ -355,18 +362,61 @@ export class StatisticsDb {
     return this.upsertBookUnlocked({ bookMd5, title: bookMd5, authors: '' });
   }
 
-  /** Events with start_time > cursor, joined to their md5, for pushing. */
+  /** Reserve the whole backlog before the first POST, including later chunks.
+   * A retry must see the original metadata even if another server edits the book.
+   * Sample the cursor in the INSERT so a concurrent acknowledgment cannot reopen a row.
+   */
+  async prepareReadestPush(server: string, isCurrent: () => boolean) {
+    await this.withAccess(async (db) => {
+      if (!isCurrent()) return;
+      await db.execute(
+        `INSERT INTO readest_stat_pending
+           (server, book_hash, title, authors, page, start_time, duration, total_pages)
+         SELECT ?, b.md5, b.title, b.authors, p.page, p.start_time, p.duration, p.total_pages
+         FROM page_stat_data p JOIN book b ON b.id = p.id_book
+         WHERE p.start_time > COALESCE((${PUSH_CURSOR}), 0)
+         ON CONFLICT(book_hash, page, start_time) DO NOTHING`,
+        [server],
+        isCurrent,
+      );
+    });
+    return isCurrent() ? this.getEventsForPush({ server }) : null;
+  }
+
+  async acknowledgeReadestPush(server: string, ids: number[], through: number): Promise<void> {
+    // Advance first: an interrupted cleanup may retry, but can never reassign a row.
+    await this.setCursor('push', through);
+    await this.withAccess((db) =>
+      db.execute(
+        `DELETE FROM readest_stat_pending WHERE server = ? AND id IN (SELECT value FROM json_each(?))`,
+        [server, JSON.stringify(ids)],
+      ),
+    );
+  }
+
+  /** Backup and third-party integrations read the full local stream by time.
+   * Readest retries its own pending rows even below another server's cursor. */
+  getEventsForPush(sinceStartTime: number): Promise<PushData>;
+  getEventsForPush(source: { server: string }): Promise<PushData & { ids: number[] }>;
   async getEventsForPush(
-    sinceStartTime: number,
-  ): Promise<{ events: PageStatEvent[]; books: StatBook[] }> {
-    const rows = await this.read<DatabaseRow>(
-      `SELECT b.md5 AS bookMd5, b.title AS title, b.authors AS authors,
+    source: number | { server: string },
+  ): Promise<PushData & { ids?: number[] }> {
+    const rows =
+      typeof source === 'number'
+        ? await this.read<DatabaseRow>(
+            `SELECT b.md5 AS bookMd5, b.title AS title, b.authors AS authors,
               p.page AS page, p.start_time AS startTime, p.duration AS duration, p.total_pages AS totalPages
        FROM page_stat_data p JOIN book b ON b.id = p.id_book
        WHERE p.start_time > ?
        ORDER BY p.start_time ASC`,
-      [sinceStartTime],
-    );
+            [source],
+          )
+        : await this.read<DatabaseRow>(
+            `SELECT id, book_hash AS bookMd5, title, authors, page, start_time AS startTime,
+              duration, total_pages AS totalPages
+       FROM readest_stat_pending WHERE server = ? ORDER BY start_time ASC`,
+            [source.server],
+          );
     const events: PageStatEvent[] = rows.map((r) => ({
       bookMd5: String(r['bookMd5']),
       page: Number(r['page']),
@@ -385,7 +435,10 @@ export class StatisticsDb {
         });
       }
     }
-    return { events, books: [...bookMap.values()] };
+    const result = { events, books: [...bookMap.values()] };
+    return typeof source === 'number'
+      ? result
+      : { ...result, ids: rows.map((r) => Number(r['id'])) };
   }
 
   async applyRemoteEvents(
@@ -426,10 +479,7 @@ export class StatisticsDb {
     // Include acknowledgments already written under per-activation keys. Pull
     // timestamps and the other integrations have independent timelines.
     if (key === 'push') {
-      const rows = await this.read<{ value: number | null }>(
-        `SELECT MAX(value) AS value FROM readest_stat_sync_state
-         WHERE key = 'push' OR key GLOB 'readest:*:push'`,
-      );
+      const rows = await this.read<{ value: number | null }>(PUSH_CURSOR);
       return rows[0]?.value ?? 0;
     }
     const rows = await this.read<{ value: number }>(

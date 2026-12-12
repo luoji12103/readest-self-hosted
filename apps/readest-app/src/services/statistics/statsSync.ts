@@ -1,7 +1,12 @@
 import type { StatisticsDb } from './statisticsDb';
 import type { SyncClient, StatPageRecord, StatBookRecord } from '@/libs/sync';
 import type { PageStatEvent, StatBook } from '@/types/statistics';
-import { getServerGeneration, isServerGenerationCurrent } from '@/services/runtimeConfig';
+import { getAPIBaseUrl } from '@/services/environment';
+import {
+  getRuntimeConfig,
+  getServerGeneration,
+  isServerGenerationCurrent,
+} from '@/services/runtimeConfig';
 
 type PushClient = Pick<SyncClient, 'pushChanges'>;
 type PullClient = Pick<SyncClient, 'pullChanges'>;
@@ -33,10 +38,14 @@ const PULL_PAGE = 1000;
 export async function pushStats(stats: StatisticsDb, client: PushClient): Promise<void> {
   const generation = getServerGeneration();
   if (!isServerGenerationCurrent(generation)) return;
-  // The outbound history is one local stream, even when the pull source changes.
-  const cursor = await stats.getCursor('push');
-  const { events, books } = await stats.getEventsForPush(cursor);
-  if (events.length === 0) return;
+  // A new activation gets a fresh authStorageId, even when returning to the
+  // same server. Identify retries by destination, never by session credentials.
+  const server = JSON.stringify([getAPIBaseUrl(), getRuntimeConfig()?.supabaseUrl]);
+  const pending = await stats.prepareReadestPush(server, () =>
+    isServerGenerationCurrent(generation),
+  );
+  if (!pending || pending.events.length === 0) return;
+  const { events, books, ids } = pending;
   const bookByHash = new Map(books.map((b) => [b.bookMd5, b]));
   let i = 0;
   while (i < events.length) {
@@ -57,7 +66,7 @@ export async function pushStats(stats: StatisticsDb, client: PushClient): Promis
     }
     await client.pushChanges({ statBooks: chunkBooks, statPages: chunk.map(toWirePage) });
     if (!isServerGenerationCurrent(generation)) return;
-    await stats.setCursor('push', chunk[chunk.length - 1]!.startTime);
+    await stats.acknowledgeReadestPush(server, ids.slice(i, end), lastStart);
     i = end;
   }
 }

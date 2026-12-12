@@ -235,6 +235,37 @@ it.each([
   }
 });
 
+it('does not reserve B’s new page for a stale push waiting on the connection', async () => {
+  vi.stubGlobal('navigator', Object.create(navigator, { locks: { value: undefined } }));
+  const reader = await otherWindow();
+  const id = await reader.upsertBook({ bookMd5: 'local', title: 'Local', authors: '' });
+  const switchTo = (server: string) => {
+    const url = `https://${server}.example.test`;
+    saveCustomServerConfig({ serverBaseUrl: url, apiBaseUrl: url, fetchedAt: 1 });
+  };
+  switchTo('a');
+  const batch = connection.batch.bind(connection);
+  await connection.execute('BEGIN');
+  vi.spyOn(connection, 'batch').mockImplementationOnce(async (statements) => {
+    try {
+      await batch(statements);
+    } finally {
+      await connection.execute('ROLLBACK');
+      switchTo('b');
+      await reader.insertPageEvent(id, { page: 7, startTime: 333, duration: 9, totalPages: 25 });
+    }
+  });
+  const pushChanges = vi.fn().mockResolvedValue({});
+  await pushStats(stats, { pushChanges });
+  expect(pushChanges).not.toHaveBeenCalled();
+  await pushStats(reader, { pushChanges });
+  expect(pushChanges).toHaveBeenCalledWith(
+    expect.objectContaining({
+      statPages: [expect.objectContaining({ page: 7 })],
+    }),
+  );
+});
+
 it.each([
   true,
   false,
