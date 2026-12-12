@@ -10,6 +10,7 @@
 //
 // Fire-and-forget housekeeping: failures are logged, never thrown.
 
+import { getServerGeneration, isServerGenerationCurrent } from '@/services/runtimeConfig';
 import type { BookDataDestination } from './types';
 
 export interface BookDataKind {
@@ -40,11 +41,13 @@ const pushTo = async (
   bookHash: string,
   units: string[],
   dest: BookDataDestination,
+  isCurrent: () => boolean,
   listings?: BookDataListings,
 ): Promise<number> => {
   let remote = listings?.get(dest.id);
   if (remote === undefined) {
     remote = await dest.list(bookHash, kind.id);
+    if (!isCurrent()) return 0;
     listings?.set(dest.id, remote);
   }
   if (!remote) return 0;
@@ -55,6 +58,7 @@ const pushTo = async (
     const bodies: ArrayBuffer[] = [];
     for (const file of files) {
       const body = await kind.readLocal(unit, file).catch(() => null);
+      if (!isCurrent()) return pushed;
       if (!body) break;
       bodies.push(body);
     }
@@ -62,11 +66,12 @@ const pushTo = async (
     try {
       for (const [i, file] of files.entries()) {
         await dest.write(bookHash, kind.id, file, bodies[i]!, kind.contentTypeOf(file));
+        if (!isCurrent()) return pushed;
         remote.add(file);
       }
     } catch (err) {
       // Quota, auth or network: the rest of this round would fail the same way.
-      console.warn(`Book data push to ${dest.id} stopped at ${unit}`, err);
+      if (isCurrent()) console.warn(`Book data push to ${dest.id} stopped at ${unit}`, err);
       break;
     }
     pushed++;
@@ -81,6 +86,8 @@ export const pushBookData = async (
   destinations: BookDataDestination[],
   listings?: BookDataListings,
 ): Promise<number> => {
+  const generation = getServerGeneration();
+  const isCurrent = () => isServerGenerationCurrent(generation);
   let units: string[];
   try {
     units = await kind.listLocal();
@@ -91,8 +98,9 @@ export const pushBookData = async (
   if (!units.length) return 0;
   let pushed = 0;
   for (const dest of destinations) {
+    if (!isCurrent()) break;
     try {
-      pushed += await pushTo(kind, bookHash, units, dest, listings);
+      pushed += await pushTo(kind, bookHash, units, dest, isCurrent, listings);
     } catch (err) {
       console.warn(`Book data push to ${dest.id} failed`, err);
     }
@@ -107,10 +115,14 @@ export const pullBookData = async (
   destinations: BookDataDestination[],
   listings?: BookDataListings,
 ): Promise<number> => {
+  const generation = getServerGeneration();
+  const isCurrent = () => isServerGenerationCurrent(generation);
   const sources = new Map<string, BookDataDestination>();
   for (const dest of destinations) {
+    if (!isCurrent()) return 0;
     try {
       const remote = await dest.list(bookHash, kind.id);
+      if (!isCurrent()) return 0;
       listings?.set(dest.id, remote);
       if (!remote) continue;
       for (const file of remote) {
@@ -124,9 +136,16 @@ export const pullBookData = async (
   }
   let imported = 0;
   for (const [unit, dest] of sources) {
+    if (!isCurrent()) break;
     try {
       if (await kind.hasLocal(unit)) continue;
-      if (await kind.importUnit(unit, (file) => dest.read(bookHash, kind.id, file))) imported++;
+      if (!isCurrent()) break;
+      const read = async (file: string) => {
+        if (!isCurrent()) return null;
+        const bytes = await dest.read(bookHash, kind.id, file);
+        return isCurrent() ? bytes : null;
+      };
+      if (await kind.importUnit(unit, read)) imported++;
     } catch (err) {
       console.warn(`Book data pull of ${unit} from ${dest.id} failed`, err);
     }

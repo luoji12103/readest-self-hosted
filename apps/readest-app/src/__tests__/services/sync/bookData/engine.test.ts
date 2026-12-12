@@ -1,4 +1,5 @@
 import { describe, expect, test, vi } from 'vitest';
+import { clearCustomServerConfig, saveCustomServerConfig } from '@/services/customServerConfig';
 
 import { pullBookData, pushBookData, type BookDataKind } from '@/services/sync/bookData/engine';
 import { createFileSyncDestination } from '@/services/sync/bookData/fileSyncDestination';
@@ -154,6 +155,65 @@ describe('pushBookData', () => {
 });
 
 describe('a sync session', () => {
+  const changeServer = () => {
+    const api = 'https://new.example.test';
+    saveCustomServerConfig({ serverBaseUrl: api, apiBaseUrl: api, fetchedAt: 1 });
+  };
+
+  test('does not upload after switching while preparing a file-sync folder', async () => {
+    const provider = new FakeFileSyncProvider();
+    const dest = createFileSyncDestination('webdav', provider);
+    vi.spyOn(provider, 'ensureDir').mockImplementationOnce(async () => changeServer());
+    try {
+      const listings = new Map([['webdav', new Set<string>()]]);
+      await pushBookData(makeKind({ 'a.mp3': 'audio' }).kind, HASH, [dest], listings);
+      expect(provider.files.size).toBe(0);
+    } finally {
+      clearCustomServerConfig();
+    }
+  });
+
+  test('a switch during the first write stops the sidecar and the next destination', async () => {
+    const dest = makeDest('webdav');
+    const next = makeDest('readest');
+    const list = vi.spyOn(next, 'list');
+    const write = vi.spyOn(dest, 'write').mockImplementation(async () => {
+      changeServer();
+    });
+    try {
+      const listings = new Map<string, Set<string> | null>();
+      const count = await pushBookData(
+        makeKind({ 'a.mp3': 'audio' }).kind,
+        HASH,
+        [dest, next],
+        listings,
+      );
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(list).not.toHaveBeenCalled();
+      expect(listings.get('webdav')).toEqual(new Set());
+      expect(count).toBe(0);
+    } finally {
+      clearCustomServerConfig();
+    }
+  });
+
+  test('a switch while reading a pack discards its bytes and stops the remaining imports', async () => {
+    const { kind, imported } = makeKind({});
+    const dest = makeDest('webdav', ['a.mp3', 'a.json', 'b.mp3', 'b.json']);
+    const read = vi.spyOn(dest, 'read').mockImplementation(async () => {
+      changeServer();
+      return enc('old audio');
+    });
+    try {
+      await pullBookData(kind, HASH, [dest]);
+      expect(imported).toEqual([]);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(kind.importUnit).toHaveBeenCalledTimes(1);
+    } finally {
+      clearCustomServerConfig();
+    }
+  });
+
   test('pushes against the listing it already has, adding what it uploads', async () => {
     // A chapter download finishes one section at a time, each starting a push
     // round: listing every destination each round doubled the requests.

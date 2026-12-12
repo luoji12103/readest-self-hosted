@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { clearCustomServerConfig, saveCustomServerConfig } from '@/services/customServerConfig';
 
 const gateMock = vi.fn();
 vi.mock('@/services/sync/cloudSyncProvider', async (orig) => ({
@@ -45,6 +46,21 @@ beforeEach(() => {
 afterEach(() => setBook(null));
 
 describe('getBookDataDestinations', () => {
+  test('does not create destinations after a switch during the user lookup', async () => {
+    gateMock.mockReturnValue({ readest: true, backends: ['webdav'], paused: false });
+    getUserIDMock.mockImplementationOnce(async () => {
+      const api = 'https://other.example.test';
+      saveCustomServerConfig({ serverBaseUrl: api, apiBaseUrl: api, fetchedAt: 1 });
+      return 'reader';
+    });
+    try {
+      expect(await ids()).toEqual([]);
+      expect(createProviderMock).not.toHaveBeenCalled();
+    } finally {
+      clearCustomServerConfig();
+    }
+  });
+
   test('returns every enabled, unpaused file-sync backend', async () => {
     gateMock.mockReturnValue({ readest: false, backends: ['webdav', 'gdrive'], paused: false });
     expect(await ids()).toEqual(['webdav', 'gdrive']);

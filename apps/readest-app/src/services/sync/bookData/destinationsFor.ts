@@ -1,5 +1,6 @@
 import { useLibraryStore } from '@/store/libraryStore';
 import { useSettingsStore } from '@/store/settingsStore';
+import { getServerGeneration, isServerGenerationCurrent } from '@/services/runtimeConfig';
 import { resolveCloudSyncGate } from '@/services/sync/cloudSyncProvider';
 import { createFileSyncProvider } from '@/services/sync/file/providerRegistry';
 import { isSyncCategoryEnabled } from '@/services/sync/syncCategories';
@@ -22,19 +23,22 @@ export const getBookDataDestinations = async (
   bookHash: string,
 ): Promise<BookDataDestination[]> => {
   if (!isSyncCategoryEnabled('book_data')) return [];
+  const generation = getServerGeneration();
   const settings = useSettingsStore.getState().settings;
   const gate = resolveCloudSyncGate(settings);
   const destinations: BookDataDestination[] = [];
 
   const book = useLibraryStore.getState().getBookByHash(bookHash);
   if (gate.readest && isSyncCategoryEnabled('book') && book?.uploadedAt && (await getUserID())) {
+    if (!isServerGenerationCurrent(generation)) return [];
     destinations.push(createReadestCloudDestination(appService));
   }
   if (!gate.paused) {
     for (const backend of gate.backends) {
+      if (!isServerGenerationCurrent(generation)) return [];
       const provider = await createFileSyncProvider(backend, settings).catch(() => null);
       if (provider) destinations.push(createFileSyncDestination(backend, provider));
     }
   }
-  return destinations;
+  return isServerGenerationCurrent(generation) ? destinations : [];
 };

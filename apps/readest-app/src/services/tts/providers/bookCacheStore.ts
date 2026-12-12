@@ -11,6 +11,12 @@
 // manifest updates and once more at session close.
 
 import { isTauriAppPlatform } from '@/services/environment';
+import {
+  getServerGeneration,
+  isServerGenerationCurrent,
+  type ServerGeneration,
+  subscribeServerSwitch,
+} from '@/services/runtimeConfig';
 import type { BookDataListings } from '@/services/sync/bookData/engine';
 import type { BookDataDestination } from '@/services/sync/bookData/types';
 import type { DatabaseService } from '@/types/database';
@@ -37,6 +43,12 @@ const syncSessions = new Map<
   string,
   { destinations: Map<string, BookDataDestination>; listings: BookDataListings }
 >();
+
+subscribeServerSwitch(() => {
+  // Keep the per-book queue: old native transfers still own their local files.
+  syncSessions.clear();
+  pendingPackPublications.clear();
+});
 
 export interface TTSCacheConfig {
   enabled: boolean;
@@ -135,6 +147,8 @@ export const createBookTTSCacheStore = (
 };
 
 export class BookTTSCacheStore implements TTSCacheStore {
+  // Opening and closing the controller's cache can both lag behind playback.
+  readonly #sessionServer = getServerGeneration();
   #appService: AppService;
   // The book key lands on the controller after construction (init()), so the
   // hash resolves lazily at first use.
@@ -198,7 +212,7 @@ export class BookTTSCacheStore implements TTSCacheStore {
         // on import), then upload local packs the remote lacks, such as ones
         // compacted before sync was turned on. Fire-and-forget like all cache
         // housekeeping.
-        this.#syncPacks(bookHash, store, 'both');
+        this.#syncPacks(bookHash, store, 'both', this.#sessionServer);
         return { db, store };
       } catch (err) {
         console.warn('TTS cache unavailable for this session', err);
@@ -236,10 +250,11 @@ export class BookTTSCacheStore implements TTSCacheStore {
   }
 
   async registerSectionMarks(section: number, marks: string[]): Promise<void> {
+    const server = getServerGeneration();
     const opened = await this.#open();
     if (!opened) return;
     await opened.store.registerSectionMarks(section, marks);
-    this.#scheduleCompact();
+    this.#scheduleCompact(server);
   }
 
   async recordMarkKey(section: number, ordinal: number, key: string): Promise<void> {
@@ -274,6 +289,7 @@ export class BookTTSCacheStore implements TTSCacheStore {
   }
 
   async completeDownloadSections(sections: number[]): Promise<void> {
+    const server = getServerGeneration();
     const opened = await this.#open();
     if (!opened) return;
     await opened.store.completeDownloadSections(sections);
@@ -282,7 +298,7 @@ export class BookTTSCacheStore implements TTSCacheStore {
     await this.#syncDownloadMarker(bookHash, opened.store);
     // A section packed earlier by listening becomes eligible only now, with
     // no new pack for compaction to push.
-    this.#syncPacks(bookHash, opened.store, 'push');
+    this.#syncPacks(bookHash, opened.store, 'push', server);
   }
 
   async cancelDownloadSections(sections: number[]): Promise<void> {
@@ -304,11 +320,12 @@ export class BookTTSCacheStore implements TTSCacheStore {
   // Immediate compaction for downloads (bypasses the debounced timer), then a
   // push if any packs were created and sync is on.
   async compact(): Promise<void> {
+    const server = getServerGeneration();
     const opened = await this.#open();
     if (!opened) return;
     const created = await opened.store.compact();
     const bookHash = this.#getBookHash();
-    if (created > 0 && bookHash) this.#syncPacks(bookHash, opened.store, 'push');
+    if (created > 0 && bookHash) this.#syncPacks(bookHash, opened.store, 'push', server);
   }
 
   async getSectionStatuses(): Promise<
@@ -347,21 +364,21 @@ export class BookTTSCacheStore implements TTSCacheStore {
 
   // Compaction is idle work: debounce it behind manifest updates so it never
   // competes with the synthesis burst at section start.
-  #scheduleCompact(): void {
+  #scheduleCompact(server: ServerGeneration): void {
     if (this.#compactTimer) clearTimeout(this.#compactTimer);
     this.#compactTimer = setTimeout(() => {
       this.#compactTimer = null;
-      void this.#compactNow();
+      void this.#compactNow(server);
     }, COMPACT_DEBOUNCE_MS);
   }
 
-  async #compactNow(): Promise<void> {
+  async #compactNow(server: ServerGeneration): Promise<void> {
     try {
       const opened = await this.#opening;
       if (!opened) return;
       const created = await opened.store.compact();
       const bookHash = this.#getBookHash();
-      if (created > 0 && bookHash) this.#syncPacks(bookHash, opened.store, 'push');
+      if (created > 0 && bookHash) this.#syncPacks(bookHash, opened.store, 'push', server);
     } catch (err) {
       console.warn('TTS cache compaction failed', err);
     }
@@ -373,8 +390,15 @@ export class BookTTSCacheStore implements TTSCacheStore {
   // would cycle).
   // Rounds for one book run one after another: overlapping rounds would both
   // see a pack missing and upload it twice, through the same Cache file.
-  #syncPacks(bookHash: string, store: SqliteTTSCacheStore, direction: 'push' | 'both'): void {
+  #syncPacks(
+    bookHash: string,
+    store: SqliteTTSCacheStore,
+    direction: 'push' | 'both',
+    server: ServerGeneration,
+  ): void {
+    const isCurrent = () => isServerGenerationCurrent(server);
     const round = async () => {
+      if (!isCurrent()) return;
       const [
         { getBookDataDestinations },
         { pullBookData, pushBookData },
@@ -390,7 +414,9 @@ export class BookTTSCacheStore implements TTSCacheStore {
         import('@/store/libraryStore'),
         import('@/store/settingsStore'),
       ]);
+      if (!isCurrent()) return;
       const current = await getBookDataDestinations(this.#appService, bookHash);
+      if (!isCurrent()) return;
       let session = syncSessions.get(bookHash);
       if (direction === 'both' || !session) {
         session = { destinations: new Map(), listings: new Map() };
@@ -421,9 +447,12 @@ export class BookTTSCacheStore implements TTSCacheStore {
         return false;
       };
       if (direction === 'both' && (await needsPull())) {
+        if (!isCurrent()) return;
         await pullBookData(kind, bookHash, destinations, listings);
       }
+      if (!isCurrent()) return;
       await pushBookData(kind, bookHash, destinations, listings);
+      if (!isCurrent()) return;
 
       // Record what each listed destination holds; one that declined the
       // book holds nothing. Start from the config as it is now: the reader's
@@ -455,7 +484,7 @@ export class BookTTSCacheStore implements TTSCacheStore {
         if (book && config) {
           const settings = useSettingsStore.getState().settings;
           await this.#appService.saveBookConfig(book, config, settings);
-          pendingPackPublications.add(bookHash);
+          if (isCurrent()) pendingPackPublications.add(bookHash);
         }
       }
     };
@@ -463,7 +492,7 @@ export class BookTTSCacheStore implements TTSCacheStore {
     const next = previous
       .then(round)
       .then(async () => {
-        if (!pendingPackPublications.has(bookHash)) return;
+        if (!isCurrent() || !pendingPackPublications.has(bookHash)) return;
         const [
           { useBookDataStore },
           { useLibraryStore },
@@ -477,23 +506,30 @@ export class BookTTSCacheStore implements TTSCacheStore {
           import('@/services/sync/syncCategories'),
           import('@/utils/access'),
         ]);
+        if (!isCurrent()) return;
         const book = useLibraryStore.getState().getBookByHash(bookHash);
         const config = useBookDataStore.getState().getConfig(bookHash);
         // Retry saved records even when Book Data has no destinations now.
         // Publish only the pack record, at the oldest timestamp: the server
         // unions it into its row without replacing reading progress. The
         // reader publishes its position separately, with a fresh XPointer.
-        if (book && config && isSyncCategoryEnabled('progress') && (await getUserID())) {
+        if (
+          book &&
+          config &&
+          isSyncCategoryEnabled('progress') &&
+          (await getUserID()) &&
+          isCurrent()
+        ) {
           await new SyncClient().pushChanges({
             configs: [
               { bookHash, metaHash: book.metaHash, ttsPacks: config.ttsPacks, updatedAt: 0 },
             ],
           });
-          pendingPackPublications.delete(bookHash);
+          if (isCurrent()) pendingPackPublications.delete(bookHash);
         }
       })
       .catch((err) => {
-        console.warn('TTS pack sync failed', err);
+        if (isCurrent()) console.warn('TTS pack sync failed', err);
       });
     syncRounds.set(bookHash, next);
     void next.then(() => {
@@ -520,7 +556,8 @@ export class BookTTSCacheStore implements TTSCacheStore {
       // during this session merge into packs before the database closes.
       const created = await opened.store.compact();
       const bookHash = this.#getBookHash();
-      if (created > 0 && bookHash) this.#syncPacks(bookHash, opened.store, 'push');
+      if (created > 0 && bookHash)
+        this.#syncPacks(bookHash, opened.store, 'push', this.#sessionServer);
       await opened.store.flush();
     } catch (err) {
       console.warn('TTS cache close housekeeping failed', err);

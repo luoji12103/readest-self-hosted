@@ -1,4 +1,5 @@
 import { FileSyncError, type FileSyncProvider } from '@/services/sync/file/provider';
+import { getServerGeneration, isServerGenerationCurrent } from '@/services/runtimeConfig';
 import type { FileSyncBackendKind } from '@/services/sync/file/providerRegistry';
 import { ancestorsOf, buildBookKindDirPath } from '@/services/sync/file/layout';
 import type { BookDataDestination } from './types';
@@ -7,6 +8,7 @@ export const createFileSyncDestination = (
   id: FileSyncBackendKind,
   provider: FileSyncProvider,
 ): BookDataDestination => {
+  const generation = getServerGeneration();
   const dirOf = (bookHash: string, kind: string) =>
     buildBookKindDirPath(provider.rootPath, bookHash, kind);
   const prepared = new Set<string>();
@@ -40,6 +42,8 @@ export const createFileSyncDestination = (
         await provider.ensureDir([...ancestorsOf(dir), dir]);
         prepared.add(dir);
       }
+      if (!isServerGenerationCurrent(generation))
+        throw new DOMException('Server changed', 'AbortError');
       await provider.writeBinary(`${dir}/${name}`, body, contentType);
     },
   };
