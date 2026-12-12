@@ -109,16 +109,21 @@ const request = async <T>(url: string, init: RequestInit = {}): Promise<T> => {
   return (await res.json()) as T;
 };
 
-const readCursor = (): VocabularyCursor | null => {
+const readCursor = (serverId: string | null): VocabularyCursor | null => {
   try {
     const raw = localStorage.getItem(CURSOR_KEY);
-    return raw ? (JSON.parse(raw) as VocabularyCursor) : null;
+    if (!raw) return null;
+    // A cold launch can switch servers before this module's cleanup subscribes.
+    // Legacy cursors have no serverId, even on the default server (null).
+    const cursor = JSON.parse(raw) as VocabularyCursor & { serverId?: string | null };
+    return cursor.serverId === serverId ? cursor : null;
   } catch {
     return null;
   }
 };
 
 const defaultDeps = async (): Promise<VocabularySyncDeps | null> => {
+  const serverId = getServerGeneration().authStorageId;
   const userId = await getUserID();
   if (!userId || !(await getAccessToken())) return null;
   return {
@@ -139,10 +144,10 @@ const defaultDeps = async (): Promise<VocabularySyncDeps | null> => {
       if (res.rejected?.length) console.warn('[vocabulary] server skipped rows', res.rejected);
       return { rows: res.rows ?? [], rejected: res.rejected ?? [] };
     },
-    getCursor: readCursor,
+    getCursor: () => readCursor(serverId),
     setCursor: (cursor) => {
       try {
-        localStorage.setItem(CURSOR_KEY, JSON.stringify(cursor));
+        localStorage.setItem(CURSOR_KEY, JSON.stringify({ ...cursor, serverId }));
       } catch {
         // No storage: the next sync just re-reads from the start.
       }
