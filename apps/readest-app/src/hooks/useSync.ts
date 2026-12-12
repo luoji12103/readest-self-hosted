@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useEnv } from '@/context/EnvContext';
 import { useSyncContext } from '@/context/SyncContext';
@@ -19,7 +19,6 @@ import { isServerGenerationCurrent, subscribeBeforeServerSwitch } from '@/servic
 import { useServerGeneration } from './useServerGeneration';
 
 const transformsFromDB = {
-  books: transformBookFromDB,
   notes: transformBookNoteFromDB,
   configs: transformBookConfigFromDB,
 };
@@ -85,9 +84,8 @@ export const BOOKS_PULL_PAGE_SIZE = 1000;
  * trailing timestamp, so advancing the cursor to the newest row seen never
  * skips rows; the millisecond-truncated cursor can re-return boundary rows,
  * deduped here with last-wins. A page shorter than the limit — or a cursor
- * that cannot advance — ends the walk. `onPage` runs after each page so the
- * caller can persist the cursor and an interrupted initial sync resumes
- * instead of restarting.
+ * that cannot advance — ends the walk. `onPage` reports fetch progress;
+ * only a successful library merge can commit the durable cursor.
  */
 export async function pullBooksPaged(
   pull: (since: number, limit: number) => Promise<BookDataRecord[] | null | undefined>,
@@ -104,9 +102,8 @@ export async function pullBooksPaged(
     } catch (err) {
       // A failed FIRST page delivered nothing — let the caller handle it
       // (auth redirect, error surface). A failed LATER page must not discard
-      // the pages already pulled: the cursor persisted by onPage has advanced
-      // past them, so dropping them here would skip their rows forever. Keep
-      // the partial delta — it matches the cursor — and resume next sync.
+      // the pages already pulled: merge the partial delta so the next sync
+      // can resume from the last page that reached the library.
       if (cursor === since) throw err;
       break;
     }
@@ -124,6 +121,9 @@ export async function pullBooksPaged(
   }
   return [...byHash.values()];
 }
+
+const toBooks = (records: BookDataRecord[]) =>
+  records.map((record) => transformBookFromDB(record as unknown as DBBook));
 
 const ONE_DAY_IN_MS = 24 * 60 * 60 * 1000;
 const EMPTY_SYNC_RESULT: SyncResult = { books: null, configs: null, notes: null };
@@ -151,6 +151,9 @@ export function useSync(bookKey?: string) {
   // null means unsynced, empty array means synced no changes
   const [syncResult, setSyncResult] = useState<SyncResult>(EMPTY_SYNC_RESULT);
   const [syncedBooks, setSyncedBooks] = useState<Book[] | null>(null);
+  // A page cursor describes what we fetched, not what survived a restart.
+  // Keep the exact delta until the library has acknowledged every batch.
+  const bookPull = useRef<{ books: Book[]; cursor: number; retry?: Book[] } | null>(null);
   const [syncedConfigs, setSyncedConfigs] = useState<BookConfig[] | null>(null);
   const [syncedNotes, setSyncedNotes] = useState<BookNote[] | null>(null);
 
@@ -169,6 +172,7 @@ export function useSync(bookKey?: string) {
         setLastSyncedAtConfigs(0);
         setLastSyncedAtNotes(0);
         setSyncResult(EMPTY_SYNC_RESULT);
+        bookPull.current = null;
         setSyncedBooks(null);
         setSyncedConfigs(null);
         setSyncedNotes(null);
@@ -219,6 +223,33 @@ export function useSync(bookKey?: string) {
     return Math.max(book?.lastSyncedAtNotes ?? 0, book?.lastPushedAtNotes ?? 0);
   };
 
+  const saveBookCursor = useCallback(
+    (cursor: number) => {
+      setLastSyncedAtBooks(cursor);
+      const latest = useSettingsStore.getState().settings;
+      setSettings({ ...latest, lastSyncedAtBooks: cursor });
+      return saveSettings(envConfig, useSettingsStore.getState().settings, generation);
+    },
+    [generation, envConfig, setSettings, saveSettings],
+  );
+
+  const finishBookPull = useCallback(
+    (books: Book[], retry: Book[] = []) => {
+      const pending = bookPull.current;
+      if (!isServerGenerationCurrent(generation) || pending?.books !== books) return;
+      if (retry.length) {
+        pending.retry = retry;
+        return;
+      }
+      bookPull.current = null;
+      void saveBookCursor(pending.cursor).catch((error) => {
+        if (isServerGenerationCurrent(generation))
+          console.error('Failed to save books cursor:', error);
+      });
+    },
+    [generation, saveBookCursor],
+  );
+
   // bookId is for configs and notes only, if bookId is provided, only pull changes for that book
   // and update the lastSyncedAt for that book in the book config
   const pullChanges = async (
@@ -230,29 +261,21 @@ export function useSync(bookKey?: string) {
     metaHash?: string,
   ) => {
     if (!isServerGenerationCurrent(generation)) return 0;
+    // A second (even empty) pull must not overtake an outstanding write.
+    const pending = type === 'books' ? bookPull.current : null;
+    if (pending && !pending.retry) return 0;
     setSyncing(true);
     setSyncError(null);
 
     try {
       let records: BookDataRecord[] | null | undefined;
       if (type === 'books' && !bookId && !metaHash) {
-        records = await pullBooksPaged(
-          async (cursor, limit) => {
-            if (!isServerGenerationCurrent(generation)) throw new Error('Server changed');
-            const result = await syncClient.pullChanges(cursor, type, undefined, undefined, limit);
-            if (!isServerGenerationCurrent(generation)) throw new Error('Server changed');
-            return (result as unknown as Record<string, BookDataRecord[] | null | undefined>)[type];
-          },
-          since,
-          (cursor) => {
-            // Persist the cursor per page so an interrupted initial sync
-            // resumes from the last page instead of restarting from `since`.
-            setLastSyncedAt(cursor);
-            const settings = useSettingsStore.getState().settings;
-            settings.lastSyncedAtBooks = cursor;
-            setSettings(settings);
-          },
-        );
+        records = await pullBooksPaged(async (cursor, limit) => {
+          if (!isServerGenerationCurrent(generation)) throw new Error('Server changed');
+          const result = await syncClient.pullChanges(cursor, type, undefined, undefined, limit);
+          if (!isServerGenerationCurrent(generation)) throw new Error('Server changed');
+          return (result as unknown as Record<string, BookDataRecord[] | null | undefined>)[type];
+        }, since);
       } else {
         const result = await syncClient.pullChanges(since, type, bookId, metaHash);
         records = (result as unknown as Record<string, BookDataRecord[] | null | undefined>)[type];
@@ -263,6 +286,33 @@ export function useSync(bookKey?: string) {
       const seenUpTo = lastSeenAt(type, bookId);
       const newRecords = records?.filter((rec) => computeMaxTimestamp([rec]) > seenUpTo);
       recordCloudFlow('pull', type, countSyncedRecords(type, newRecords));
+      if (type === 'books' && (records?.length || pending)) {
+        const delta = records ?? [];
+        // Pull from the last committed cursor as usual, but don't replay
+        // successful rows over local edits. Newer remote rows supersede retries.
+        const books = toBooks(
+          pending && since
+            ? delta.filter((row) => computeMaxTimestamp([row]) > pending.cursor)
+            : delta,
+        );
+        if (pending?.retry) {
+          const fresh = new Set(books.map((book) => book.hash));
+          for (const book of pending.retry) if (!fresh.has(book.hash)) books.push(book);
+        }
+        // A forced refresh can include rows older than the previous cursor.
+        // A restart after a partial write must still fetch those rows.
+        if (since === 0 && useSettingsStore.getState().settings.lastSyncedAtBooks) {
+          await saveBookCursor(0);
+          if (!isServerGenerationCurrent(generation)) return 0;
+        }
+        bookPull.current = {
+          books,
+          cursor: Math.max(pending?.cursor ?? 0, computeMaxTimestamp(delta)),
+        };
+        setSyncedBooks(books);
+        return countSyncedRecords(type, records);
+      }
+      if (type === 'books' && records) setSyncedBooks([]);
       if (since > 1000 && !records?.length) return 0;
       // For since <= 1000, we set lastSyncedAt to now if no records returned
       const maxTime = records?.length ? computeMaxTimestamp(records) : Date.now();
@@ -325,7 +375,9 @@ export function useSync(bookKey?: string) {
         // only integration not re-hydrated from the server replica) would be
         // silently overwritten on disk here and read back as "Not connected"
         // after the app is reopened. Issue #4780.
-        saveSettings(envConfig, useSettingsStore.getState().settings, generation);
+        if (type !== 'books' || !bookPull.current) {
+          saveSettings(envConfig, useSettingsStore.getState().settings, generation);
+        }
       }
     }
   };
@@ -340,6 +392,7 @@ export function useSync(bookKey?: string) {
       const result = await syncClient.pushChanges(payload);
       if (!isServerGenerationCurrent(generation)) return false;
       setSyncResult(result);
+      if (result.books && !bookPull.current) setSyncedBooks(toBooks(result.books));
       for (const type of pushedTypes) {
         const seenUpTo = lastSeenAt(type, bookKey);
         const rows = (payload[type] ?? []) as { updatedAt?: number }[];
@@ -438,17 +491,13 @@ export function useSync(bookKey?: string) {
 
   useEffect(() => {
     if (stateGeneration === generation && isServerGenerationCurrent(generation) && !syncing) {
-      const { books: dbBooks, configs: dbBookConfigs, notes: dbBookNotes } = syncResult;
-      const books = dbBooks?.map((dbBook) =>
-        transformsFromDB['books'](dbBook as unknown as DBBook),
-      );
+      const { configs: dbBookConfigs, notes: dbBookNotes } = syncResult;
       const configs = dbBookConfigs?.map((dbBookConfig) =>
         transformsFromDB['configs'](dbBookConfig as unknown as DBBookConfig),
       );
       const notes = dbBookNotes?.map((dbBookNote) =>
         transformsFromDB['notes'](dbBookNote as unknown as DBBookNote),
       );
-      if (books) setSyncedBooks(books);
       if (configs) setSyncedConfigs(configs);
       if (notes) setSyncedNotes(notes);
     }
@@ -460,6 +509,7 @@ export function useSync(bookKey?: string) {
     syncError: current ? syncError : null,
     syncResult: current ? syncResult : EMPTY_SYNC_RESULT,
     syncedBooks: current ? syncedBooks : null,
+    finishBookPull: current ? finishBookPull : undefined,
     syncedConfigs: current ? syncedConfigs : null,
     syncedNotes: current ? syncedNotes : null,
     lastSyncedAtBooks: current ? lastSyncedAtBooks : 0,

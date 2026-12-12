@@ -37,7 +37,7 @@ export const useBooksSync = () => {
   const { envConfig, appService } = useEnv();
   const { library, isSyncing, libraryLoaded } = useLibraryStore();
   const { setLibrary, setIsSyncing, setSyncProgress } = useLibraryStore();
-  const { useSyncInited, syncedBooks, syncBooks, lastSyncedAtBooks } = useSync();
+  const { useSyncInited, syncedBooks, syncBooks, lastSyncedAtBooks, finishBookPull } = useSync();
   const isPullingRef = useRef(false);
   // A library change that lands while a sync is in flight must not be lost.
   // The post-import chain (push, pull, follow-up pull) runs for seconds and a
@@ -233,7 +233,10 @@ export const useBooksSync = () => {
       (book) =>
         !demoHashes.has(book.hash) && !(isAudiobook(book) && !parseAbsFilePath(book.filePath)),
     );
-    if (!cloudBooks.length) return;
+    if (!cloudBooks.length) {
+      finishBookPull?.(syncedBooks);
+      return;
+    }
 
     // Process old books first so that when we update the library the order is preserved
     cloudBooks.sort((a, b) => a.updatedAt - b.updatedAt);
@@ -331,35 +334,62 @@ export const useBooksSync = () => {
       if (!isServerGenerationCurrent(generation)) return;
     }
 
-    // Rebase each completed batch, including the old-book refresh, on the
-    // current shelf. Never append to an array already held by the store.
-    const publish = async (batch: Book[]) => {
-      if (!isServerGenerationCurrent(generation)) return;
+    // Rebase before writing (including retries) and again after I/O: a
+    // concurrent import, edit or removal can land at either boundary.
+    const rebase = (batch: Book[]) => {
       const latest = new Map(useLibraryStore.getState().library.map((book) => [book.hash, book]));
       const changes: Book[] = [];
-      for (const book of batch) {
-        const before = originals.get(book.hash);
-        const current = latest.get(book.hash);
-        // A concurrent import, removal or retirement owns this hash now.
+      const restored = new Map<string, Book>();
+      for (const incoming of batch) {
+        const before = originals.get(incoming.hash);
+        const current = latest.get(incoming.hash);
         if (!!before !== !!current || before?.deletedAt !== current?.deletedAt) continue;
+        const book = { ...incoming };
         if (before && current) {
           // Keep local fields edited during cover I/O, including cleared fields.
           const keys = new Set([...Object.keys(before), ...Object.keys(current)] as (keyof Book)[]);
           for (const key of keys) {
             if (current[key] !== before[key]) Object.assign(book, { [key]: current[key] });
           }
+          if (before.deletedAt && !book.deletedAt) restored.set(book.hash, before);
         }
         latest.set(book.hash, book);
         changes.push(book);
       }
-      if (!changes.length) return;
-      setLibrary([...latest.values()]);
-      await appService?.saveLibraryBooks(changes, {
-        assertCurrent: () => {
-          if (!isServerGenerationCurrent(generation))
-            throw new DOMException('Server changed', 'AbortError');
-        },
-      });
+      return { latest, changes, restored };
+    };
+
+    let retry: Book[] = [];
+    const publish = async (batch: Book[]) => {
+      if (!batch.length) return;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (!isServerGenerationCurrent(generation)) return;
+        const { changes, restored } = rebase(batch);
+        if (!changes.length) return;
+        try {
+          if (!appService) throw new Error('Library service unavailable');
+          await appService.saveLibraryBooks(changes, {
+            requirePersisted: true,
+            restored,
+            assertCurrent: () => {
+              if (!isServerGenerationCurrent(generation))
+                throw new DOMException('Server changed', 'AbortError');
+            },
+          });
+        } catch (error) {
+          if (!isServerGenerationCurrent(generation)) return;
+          if (attempt === 0) {
+            console.warn('Retrying library batch after a failed save:', error);
+            continue;
+          }
+          console.error('Library batch not saved; retaining it for retry:', error);
+          for (const book of changes) retry.push(syncedByHash.get(book.hash)!);
+          return;
+        }
+        if (!isServerGenerationCurrent(generation)) return;
+        setLibrary([...rebase(changes).latest.values()]);
+        return;
+      }
     };
 
     // `uploadedAt` gates adoption so a peer never shelves a book whose file it
@@ -422,8 +452,10 @@ export const useBooksSync = () => {
         setSyncProgress(progress);
       }
     } catch (err) {
+      retry = [...syncedBooks];
       if (isServerGenerationCurrent(generation)) console.error('Error updating new books:', err);
     } finally {
+      if (isServerGenerationCurrent(generation)) finishBookPull?.(syncedBooks, retry);
       if (newBooks.length > 0 && isServerGenerationCurrent(generation)) {
         setIsSyncing(false);
       }
