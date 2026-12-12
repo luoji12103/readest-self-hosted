@@ -230,7 +230,7 @@ export const downloadFile = async ({
     const dir = dst.slice(0, Math.max(dst.lastIndexOf('/'), dst.lastIndexOf('\\')) + 1);
     const target = generation ? `${dir}.readest-${uuidv4()}.part` : dst;
     try {
-      const responseHeaders = await tauriDownload(
+      return await tauriDownload(
         downloadUrl,
         target,
         onProgress,
@@ -238,12 +238,13 @@ export const downloadFile = async ({
         undefined,
         singleThreaded,
         skipSslVerification,
+        generation
+          ? async () => {
+              assertCurrentServer(generation);
+              await rename(target, dst);
+            }
+          : undefined,
       );
-      if (generation) {
-        assertCurrentServer(generation);
-        await rename(target, dst);
-      }
-      return responseHeaders;
     } catch (error) {
       if (generation) {
         await appService.deleteFile(target, 'None').catch((cleanupError) => {

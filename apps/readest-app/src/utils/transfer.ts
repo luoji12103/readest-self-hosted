@@ -1,4 +1,4 @@
-import { invoke, Channel } from '@tauri-apps/api/core';
+import { invoke, Channel, Resource } from '@tauri-apps/api/core';
 
 export type UploadMethod = 'POST' | 'PUT';
 
@@ -202,6 +202,7 @@ export const tauriDownload = async (
   body?: string,
   singleThreaded?: boolean,
   skipSslVerification?: boolean,
+  publish?: () => Promise<void>,
 ): Promise<Record<string, string>> => {
   const ids = new Uint32Array(1);
   window.crypto.getRandomValues(ids);
@@ -212,15 +213,30 @@ export const tauriDownload = async (
     onProgress.onmessage = progressHandler;
   }
 
-  const responseHeaders = await invoke<Record<string, string>>('download_file', {
-    id,
-    url,
-    filePath,
-    headers: headers ?? {},
-    onProgress,
-    body,
-    singleThreaded,
-    skipSslVerification,
-  });
-  return responseHeaders;
+  const result = await invoke<{ headers: Record<string, string>; stage: number | null }>(
+    'download_file',
+    {
+      staged: !!publish,
+      id,
+      url,
+      filePath,
+      headers: headers ?? {},
+      onProgress,
+      body,
+      singleThreaded,
+      skipSslVerification,
+    },
+  );
+  if (publish) {
+    if (result.stage == null) throw new Error('Incomplete staged download');
+    const stage = new Resource(result.stage);
+    try {
+      await publish();
+    } finally {
+      await stage
+        .close()
+        .catch((error) => console.warn('Failed to release download stage:', error));
+    }
+  }
+  return result.headers;
 };

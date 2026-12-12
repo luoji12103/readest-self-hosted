@@ -20,7 +20,10 @@ use read_progress_stream::ReadProgressStream;
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{LazyLock, Mutex},
+};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -277,12 +280,153 @@ async fn send(
     Err(Error::ContentLength("too many redirects".into()))
 }
 
+// A download remains active through JS's server check and rename. A WebView
+// owns the native resource after the transfer, so losing it also drops the reservation.
+static ACTIVE_STAGES: LazyLock<Mutex<HashSet<uuid::Uuid>>> = LazyLock::new(Mutex::default);
+
+struct StagedDownload(uuid::Uuid);
+
+impl tauri::Resource for StagedDownload {}
+
+impl Drop for StagedDownload {
+    fn drop(&mut self) {
+        ACTIVE_STAGES.lock().unwrap().remove(&self.0);
+    }
+}
+
+fn stage_id(path: &Path) -> Option<uuid::Uuid> {
+    let name = path
+        .file_name()?
+        .to_str()?
+        .strip_prefix(".readest-")?
+        .strip_suffix(".part")?;
+    let id = uuid::Uuid::try_parse(name).ok()?;
+    (name == id.hyphenated().to_string()).then_some(id)
+}
+
+impl StagedDownload {
+    fn begin(path: &Path, allowed: impl Fn(&Path) -> bool) -> Result<Self> {
+        let id = stage_id(path).ok_or_else(|| Error::Forbidden(path.display().to_string()))?;
+        if !ACTIVE_STAGES.lock().unwrap().insert(id) {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+        }
+        let stage = Self(id);
+        if let Some(dir) = path.parent() {
+            if let Err(error) = Self::reclaim(dir, allowed) {
+                log::warn!("Could not clean up abandoned cloud downloads: {error}");
+            }
+        }
+        Ok(stage)
+    }
+
+    fn reclaim(dir: &Path, allowed: impl Fn(&Path) -> bool) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let Some(id) = stage_id(&path) else { continue };
+            if !entry.file_type()?.is_file() || !allowed(&path) {
+                continue;
+            }
+            let active = ACTIVE_STAGES.lock().unwrap();
+            if !active.contains(&id) {
+                if let Err(error) = std::fs::remove_file(&path) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        log::warn!("Could not remove abandoned cloud download: {error}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+pub struct DownloadResult {
+    headers: HashMap<String, String>,
+    stage: Option<tauri::ResourceId>,
+}
+
 #[command]
 #[allow(clippy::too_many_arguments)] // Tauri command surface mirrors the JS caller's options.
 pub async fn download_file<R: tauri::Runtime>(
     app: AppHandle<R>,
+    webview: tauri::Webview<R>,
+    staged: Option<bool>,
     url: &str,
     file_path: &str,
+    headers: HashMap<String, String>,
+    body: Option<String>,
+    single_threaded: Option<bool>,
+    skip_ssl_verification: Option<bool>,
+    on_progress: Channel<ProgressPayload>,
+) -> Result<DownloadResult> {
+    let allowed_path = ensure_path_allowed(&app, file_path)?;
+    let stage = if staged.unwrap_or(false) {
+        Some(StagedDownload::begin(&allowed_path, |path| {
+            path.to_str().is_some_and(|s| {
+                ensure_path_allowed(&app, s).is_ok_and(|resolved| resolved == path)
+            })
+        })?)
+    } else {
+        None
+    };
+    let headers = download_to_path(
+        url,
+        &allowed_path,
+        headers,
+        body,
+        single_threaded,
+        skip_ssl_verification,
+        on_progress,
+    )
+    .await?;
+    Ok(DownloadResult {
+        headers,
+        stage: stage.map(|stage| webview.resources_table().add(stage)),
+    })
+}
+
+async fn read_range(
+    mut response: reqwest::Response,
+    start: u64,
+    end: u64,
+    total: u64,
+) -> Result<Vec<u8>> {
+    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(Error::HttpErrorCode(
+            response.status().as_u16(),
+            "expected partial content".into(),
+        ));
+    }
+    let expected = format!("bytes {start}-{end}/{total}");
+    if !response
+        .headers()
+        .get("content-range")
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(expected.as_bytes()))
+    {
+        return Err(Error::ContentLength(format!(
+            "Expected Content-Range: {expected}"
+        )));
+    }
+    let length = (end - start + 1) as usize;
+    let mut bytes = Vec::with_capacity(length);
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > length - bytes.len() {
+            return Err(Error::ContentLength(format!(
+                "Too many bytes for {expected}"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() != length {
+        return Err(Error::ContentLength(format!("Wrong length for {expected}")));
+    }
+    Ok(bytes)
+}
+
+async fn download_to_path(
+    url: &str,
+    file_path: &Path,
     headers: HashMap<String, String>,
     body: Option<String>,
     single_threaded: Option<bool>,
@@ -292,9 +436,6 @@ pub async fn download_file<R: tauri::Runtime>(
     use futures::stream::{self, StreamExt};
     use std::cmp::min;
     use tokio::io::AsyncSeekExt;
-
-    let allowed_path = ensure_path_allowed(&app, file_path)?;
-    let file_path = allowed_path.as_path();
 
     const PART_SIZE: u64 = 1024 * 1024;
 
@@ -320,6 +461,9 @@ pub async fn download_file<R: tauri::Runtime>(
         on_progress: Channel<ProgressPayload>,
     ) -> Result<HashMap<String, String>> {
         let response = send(client, verified, url, body.as_ref(), headers).await?;
+        if response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(Error::ContentLength("Unexpected partial response".into()));
+        }
         if !response.status().is_success() {
             return Err(Error::HttpErrorCode(
                 response.status().as_u16(),
@@ -334,7 +478,8 @@ pub async fn download_file<R: tauri::Runtime>(
             }
         }
 
-        let total = response.content_length().unwrap_or(0);
+        let expected = response.content_length();
+        let total = expected.unwrap_or(0);
         let mut file = BufWriter::new(File::create(file_path).await?);
         let mut stream = response.bytes_stream();
 
@@ -349,6 +494,9 @@ pub async fn download_file<R: tauri::Runtime>(
             });
         }
         file.flush().await?;
+        if expected.is_some_and(|length| length != stats.total_transferred) {
+            return Err(Error::ContentLength("Incomplete download".into()));
+        }
 
         Ok(resp_headers)
     }
@@ -370,28 +518,13 @@ pub async fn download_file<R: tauri::Runtime>(
     let mut range_headers = headers.clone();
     range_headers.insert("Range".into(), "bytes=0-0".into());
     let range_resp = send(&client, verified.as_ref(), url, None, &range_headers).await?;
-    let accept_ranges = range_resp
-        .headers()
-        .get("accept-ranges")
-        .map(|v| v.to_str().unwrap_or(""))
-        .unwrap_or("")
-        .eq_ignore_ascii_case("bytes");
-    let total = range_resp
-        .headers()
-        .get("content-range")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split('/').nth(1))
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-
-    let mut resp_headers = HashMap::new();
-    for (key, value) in range_resp.headers().iter() {
-        if let Ok(val_str) = value.to_str() {
-            resp_headers.insert(key.to_string(), val_str.to_string());
-        }
+    if !range_resp.status().is_success() {
+        return Err(Error::HttpErrorCode(
+            range_resp.status().as_u16(),
+            range_resp.text().await.unwrap_or_default(),
+        ));
     }
-
-    if !accept_ranges || total == 0 {
+    if range_resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         return single_threaded_download(
             &client,
             verified.as_ref(),
@@ -404,66 +537,61 @@ pub async fn download_file<R: tauri::Runtime>(
         .await;
     }
 
+    let total = range_resp
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split_once('/'))
+        .and_then(|(_, len)| len.parse::<u64>().ok())
+        .filter(|len| *len > 0)
+        .ok_or_else(|| Error::ContentLength("Invalid Content-Range".into()))?;
+    let resp_headers = range_resp
+        .headers()
+        .iter()
+        .filter_map(|(key, value)| Some((key.to_string(), value.to_str().ok()?.to_owned())))
+        .collect();
+    read_range(range_resp, 0, 0, total).await?;
+
     // Multi-part download with range access
     let part_count = total.div_ceil(PART_SIZE);
     let file = File::create(file_path).await?;
     file.set_len(total).await?;
 
-    let file = Arc::new(tokio::sync::Mutex::new(file));
-    let progress = Arc::new(tokio::sync::Mutex::new(TransferStats::default()));
+    let file = tokio::sync::Mutex::new(file);
+    let progress = tokio::sync::Mutex::new(TransferStats::default());
 
     stream::iter(0..part_count)
-        .for_each_concurrent(8, |i| {
-            let client = client.clone();
-            let verified = verified.clone();
-            let file = Arc::clone(&file);
-            let progress = Arc::clone(&progress);
-            let headers = headers.clone();
-            let url = url.to_string();
-            let on_progress = on_progress.clone();
-
+        .map(Ok::<_, Error>)
+        .try_for_each_concurrent(8, |i| {
+            let mut headers = headers.clone();
+            let client = &client;
+            let verified = verified.as_ref();
+            let file = &file;
+            let progress = &progress;
+            let on_progress = &on_progress;
             async move {
                 let start = i * PART_SIZE;
                 let end = min(start + PART_SIZE - 1, total - 1);
-                let range_header = format!("bytes={start}-{end}");
-
-                let mut headers = headers;
-                headers.insert("Range".into(), range_header);
-
-                let resp = match send(&client, verified.as_ref(), &url, None, &headers).await {
-                    Ok(r) => r,
-                    Err(_) => return,
-                };
-
-                if !resp.status().is_success()
-                    && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT
-                {
-                    return;
-                }
-
-                let bytes = match resp.bytes().await {
-                    Ok(b) => b,
-                    Err(_) => return,
-                };
-
+                headers.insert("Range".into(), format!("bytes={start}-{end}"));
+                let resp = send(client, verified, url, None, &headers).await?;
+                let bytes = read_range(resp, start, end, total).await?;
                 {
                     let mut f = file.lock().await;
-                    f.seek(std::io::SeekFrom::Start(start)).await.unwrap();
-                    f.write_all(&bytes).await.unwrap();
+                    f.seek(std::io::SeekFrom::Start(start)).await?;
+                    f.write_all(&bytes).await?;
                 }
-
-                {
-                    let mut stat = progress.lock().await;
-                    stat.record_chunk_transfer(bytes.len());
-                    let _ = on_progress.send(ProgressPayload {
-                        progress: stat.total_transferred,
-                        total,
-                        transfer_speed: stat.transfer_speed,
-                    });
-                }
+                let mut stat = progress.lock().await;
+                stat.record_chunk_transfer(bytes.len());
+                let _ = on_progress.send(ProgressPayload {
+                    progress: stat.total_transferred,
+                    total,
+                    transfer_speed: stat.transfer_speed,
+                });
+                Ok(())
             }
         })
-        .await;
+        .await?;
+    file.into_inner().flush().await?;
 
     Ok(resp_headers)
 }
@@ -667,6 +795,120 @@ mod tests {
             requests
         });
         (port, server)
+    }
+
+    #[test]
+    fn retry_reclaims_only_abandoned_stages_across_webviews() {
+        let dir = std::env::temp_dir().join(format!("readest-retry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let stage = || dir.join(format!(".readest-{}.part", uuid::Uuid::new_v4()));
+        let active = stage();
+        let orphan = stage();
+        let denied = stage();
+        let folder = stage();
+        let unrelated = [
+            dir.join("cover.png"),
+            dir.join("book.part"),
+            dir.join(".readest-custom.part"),
+            denied.clone(),
+        ];
+        let mut first_window = tauri::ResourceTable::default();
+        first_window.add(super::StagedDownload::begin(&active, |_| true).unwrap());
+        std::fs::create_dir(&folder).unwrap();
+        for path in unrelated.iter().chain([&active, &orphan]) {
+            std::fs::write(path, b"book").unwrap();
+        }
+        let retry = stage();
+        let _second_window = super::StagedDownload::begin(&retry, |path| path != denied).unwrap();
+        assert!(!orphan.exists(), "abandoned download survived retry");
+        assert!(active.exists(), "removed a download waiting for rename");
+        drop(first_window);
+        let _third_window = super::StagedDownload::begin(&stage(), |path| path != denied).unwrap();
+        assert!(!active.exists(), "destroyed webview retained its stage");
+        assert!(folder.is_dir());
+        for path in unrelated {
+            assert_eq!(std::fs::read(path).unwrap(), b"book");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    const PROBE: &str = "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes 0-0/4\r\nContent-Length: 1\r\nConnection: close\r\n\r\nb";
+
+    async fn download(responses: Vec<String>) -> super::Result<Vec<u8>> {
+        let (port, server) = serve(move |_| responses).await;
+        let path = std::env::temp_dir().join(format!("readest-range-{}", uuid::Uuid::new_v4()));
+        let result = super::download_to_path(
+            &format!("http://127.0.0.1:{port}/book"),
+            &path,
+            HashMap::new(),
+            None,
+            None,
+            None,
+            tauri::ipc::Channel::new(|_| Ok(())),
+        )
+        .await;
+        server.abort();
+        let bytes = std::fs::read(&path);
+        if bytes.is_ok() {
+            std::fs::remove_file(path).unwrap();
+        }
+        result?;
+        Ok(bytes?)
+    }
+
+    fn part(range: &str, len: u64, body: &str) -> String {
+        format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}")
+    }
+
+    #[tokio::test]
+    async fn failed_range_cannot_publish_a_preallocated_file() {
+        for response in [
+            "HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            BOOK.to_string(),
+            part("0-3/4", 4, "bo"),
+            part("0-3/4", 2, "bo"),
+            part("0-3/4", 5, "books"),
+            part("1-4/5", 4, "book"),
+            String::new(),
+        ] {
+            let result = download(vec![PROBE.to_owned(), response.clone()]).await;
+            assert!(result.is_err(), "accepted {response:?} as {result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_range_probe_is_not_retried_as_a_full_download() {
+        let error = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        assert!(download(vec![error.to_owned(), BOOK.to_owned()])
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_truncated_probes_and_partial_responses_to_full_requests() {
+        let truncated = PROBE.trim_end_matches('b').to_owned();
+        assert!(download(vec![truncated, part("0-3/4", 4, "book")])
+            .await
+            .is_err());
+        assert!(download(vec![BOOK.to_owned(), part("0-1/4", 2, "bo")])
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn downloads_complete_ranges_and_servers_without_range_support() {
+        assert_eq!(
+            download(vec![PROBE.to_owned(), part("0-3/4", 4, "book")])
+                .await
+                .unwrap(),
+            b"book"
+        );
+        assert_eq!(
+            download(vec![BOOK.to_owned(), BOOK.to_owned()])
+                .await
+                .unwrap(),
+            b"book"
+        );
     }
 
     fn redirect(status: &str, location: &str) -> String {
