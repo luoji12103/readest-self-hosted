@@ -49,6 +49,59 @@ function bindLifecycle(): void {
   });
 }
 
+type Statements = Pick<DatabaseService, 'select'> & {
+  execute(sql: string, params: (number | string)[]): Promise<unknown>;
+};
+
+async function waitForConnection<T>(acquire: () => Promise<T>): Promise<T> {
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    try {
+      return await acquire();
+    } catch (error) {
+      // Only retry a nested BEGIN. Never roll back the other window's work.
+      if (
+        Date.now() >= deadline ||
+        !String(error).includes('cannot start a transaction within a transaction')
+      )
+        throw error;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+}
+
+// The native plugin holds its connection mutex through a whole batch, including
+// BEGIN and COMMIT. A delayed IPC reply therefore never holds a transaction.
+function localStatements(db: DatabaseService): Statements {
+  const changes = async () => (await db.select<{ n: number }>('SELECT total_changes() AS n'))[0]!.n;
+  return {
+    async select<T extends DatabaseRow>(sql: string, params?: unknown[]) {
+      // The empty batch can only start outside a transaction. Check the shared
+      // connection's change count in the SELECT itself: a pull that wrote after
+      // the sample (even if later rolled back) must not return rows over IPC.
+      for (;;) {
+        const before = await changes();
+        await waitForConnection(() => db.batch([]));
+        const rows = await db.select<T>(`SELECT * FROM (${sql}) WHERE total_changes() = ?`, [
+          ...(params ?? []),
+          before,
+        ]);
+        // Distinguish an empty result from a rejected snapshot.
+        if (rows.length || before === (await changes())) return rows;
+      }
+    },
+    execute(sql, params) {
+      // batch has no bind API. Only these fixed SQL templates use '?' slots.
+      let i = 0;
+      const statement = sql.replaceAll('?', () => {
+        const value = params[i++]!;
+        return typeof value === 'number' ? String(value) : `'${value.replaceAll("'", "''")}'`;
+      });
+      return waitForConnection(() => db.batch([statement]));
+    },
+  };
+}
+
 /**
  * Typed wrapper over the KOReader-compatible `statistics.db`. All identity is
  * keyed on `book_hash` (= Book.hash); the local autoincrement `id_book` never
@@ -76,31 +129,16 @@ export class StatisticsDb {
     }
   }
 
-  private withAccess<T>(task: () => Promise<T>): Promise<T> {
-    // Without Web Locks a JS queue covers only this window. Claim the shared
-    // native connection with BEGIN even for a read or a single local write.
+  private withAccess<T>(task: (db: Statements) => Promise<T>): Promise<T> {
     return this.withLock(() =>
-      isTauriAppPlatform() && !globalThis.navigator?.locks ? this.transaction(task) : task(),
+      task(
+        isTauriAppPlatform() && !globalThis.navigator?.locks ? localStatements(this.db) : this.db,
+      ),
     );
   }
 
   private async transaction<T>(task: () => Promise<T>, isCurrent = () => true): Promise<T> {
-    const deadline = Date.now() + 30_000;
-    for (;;) {
-      try {
-        await this.db.execute('BEGIN');
-        break;
-      } catch (error) {
-        // Only retry acquisition, never the body or a failed commit. A nested
-        // BEGIN leaves the owning window's transaction intact.
-        if (
-          Date.now() >= deadline ||
-          !String(error).includes('cannot start a transaction within a transaction')
-        )
-          throw error;
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-    }
+    await waitForConnection(() => this.db.execute('BEGIN'));
     try {
       const result = await task();
       await this.db.execute(isCurrent() ? 'COMMIT' : 'ROLLBACK');
@@ -112,7 +150,7 @@ export class StatisticsDb {
   }
 
   private read<T extends DatabaseRow>(sql: string, params?: unknown[]): Promise<T[]> {
-    return this.withAccess(() => this.db.select<T>(sql, params));
+    return this.withAccess((db) => db.select<T>(sql, params));
   }
 
   /** Production entry point — opens + migrates statistics.db (per-tab singleton). */
@@ -158,43 +196,44 @@ export class StatisticsDb {
   }
 
   upsertBook(book: StatBook): Promise<number> {
-    return this.withAccess(() => this.upsertBookUnlocked(book));
+    return this.withAccess((db) => this.upsertBookUnlocked(book, db));
   }
 
-  private async upsertBookUnlocked(book: StatBook): Promise<number> {
-    const existing = await this.db.select<BookRow>(`SELECT id FROM book WHERE md5 = ? LIMIT 1`, [
+  private async upsertBookUnlocked(book: StatBook, db: Statements = this.db): Promise<number> {
+    const existing = await db.select<BookRow>(`SELECT id FROM book WHERE md5 = ? LIMIT 1`, [
       book.bookMd5,
     ]);
     if (existing[0]) {
       // md5 is the identity; keep the latest title/authors (LWW, matches server stat_books).
-      await this.db.execute(`UPDATE book SET title = ?, authors = ? WHERE id = ?`, [
+      await db.execute(`UPDATE book SET title = ?, authors = ? WHERE id = ?`, [
         book.title,
         book.authors,
         existing[0].id,
       ]);
       return existing[0].id;
     }
-    await this.db.execute(
+    await db.execute(
       `INSERT INTO book (title, authors, md5, notes, last_open, highlights, pages, total_read_time, total_read_pages)
        VALUES (?, ?, ?, 0, 0, 0, 0, 0, 0)
        ON CONFLICT(title, authors, md5) DO NOTHING`,
       [book.title, book.authors, book.bookMd5],
     );
-    const rows = await this.db.select<BookRow>(`SELECT id FROM book WHERE md5 = ? LIMIT 1`, [
+    const rows = await db.select<BookRow>(`SELECT id FROM book WHERE md5 = ? LIMIT 1`, [
       book.bookMd5,
     ]);
     return rows[0]!.id;
   }
 
   insertPageEvent(idBook: number, e: Omit<PageStatEvent, 'bookMd5'>): Promise<void> {
-    return this.withAccess(() => this.insertPageEventUnlocked(idBook, e));
+    return this.withAccess((db) => this.insertPageEventUnlocked(idBook, e, db));
   }
 
   private async insertPageEventUnlocked(
     idBook: number,
     e: Omit<PageStatEvent, 'bookMd5'>,
+    db: Statements = this.db,
   ): Promise<void> {
-    await this.db.execute(
+    await db.execute(
       `INSERT INTO page_stat_data (id_book, page, start_time, duration, total_pages)
        VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(id_book, page, start_time)
@@ -204,11 +243,14 @@ export class StatisticsDb {
   }
 
   recomputeBookTotals(idBook: number): Promise<void> {
-    return this.withAccess(() => this.recomputeBookTotalsUnlocked(idBook));
+    return this.withAccess((db) => this.recomputeBookTotalsUnlocked(idBook, db));
   }
 
-  private async recomputeBookTotalsUnlocked(idBook: number): Promise<void> {
-    await this.db.execute(
+  private async recomputeBookTotalsUnlocked(
+    idBook: number,
+    db: Statements = this.db,
+  ): Promise<void> {
+    await db.execute(
       `UPDATE book SET
          total_read_time  = COALESCE((SELECT SUM(duration) FROM page_stat_data WHERE id_book = ?), 0),
          total_read_pages = COALESCE((SELECT COUNT(DISTINCT page) FROM page_stat_data WHERE id_book = ?), 0),
@@ -398,8 +440,8 @@ export class StatisticsDb {
   }
 
   async setCursor(key: CursorKey, value: number): Promise<void> {
-    await this.withAccess(() =>
-      this.db.execute(
+    await this.withAccess((db) =>
+      db.execute(
         `INSERT INTO readest_stat_sync_state (key, value) VALUES (?, ?)
        ON CONFLICT(key) DO UPDATE SET value =
          CASE WHEN excluded.key = 'push' THEN max(value, excluded.value) ELSE excluded.value END`,

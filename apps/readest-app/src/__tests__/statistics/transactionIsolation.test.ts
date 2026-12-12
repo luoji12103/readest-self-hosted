@@ -50,12 +50,15 @@ function installWebLocks(onBlocked: () => void) {
 function pauseAfter(fragment: string, onBlocked: () => void) {
   const paused = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
+  const onError = (error: unknown): never => {
+    if (String(error).includes('cannot start a transaction within a transaction')) onBlocked();
+    throw error;
+  };
+  const batch = connection.batch.bind(connection);
+  vi.spyOn(connection, 'batch').mockImplementation((sql) => batch(sql).catch(onError));
   const execute = connection.execute.bind(connection);
   vi.spyOn(connection, 'execute').mockImplementation(async (sql, params) => {
-    const result = await execute(sql, params).catch((error: unknown) => {
-      if (String(error).includes('cannot start a transaction within a transaction')) onBlocked();
-      throw error;
-    });
+    const result = await execute(sql, params).catch(onError);
     if (sql.includes(fragment)) {
       paused.resolve();
       await resume.promise;
@@ -86,6 +89,90 @@ async function otherWindow() {
   const other = await import('@/services/statistics/statisticsDb');
   return other.StatisticsDb.from(connection);
 }
+
+it.each([
+  'read',
+  'write',
+])('records a page while another native window awaits a local %s result without Web Locks', async (operation) => {
+  vi.stubGlobal('navigator', Object.create(navigator, { locks: { value: undefined } }));
+  const reader = await otherWindow();
+  const id = await reader.upsertBook({ bookMd5: 'local', title: 'Local', authors: '' });
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const delayReturn = async (sql: string) => {
+    if (!sql.includes(operation === 'read' ? 'AS seconds' : 'UPDATE book SET')) return;
+    reached.resolve();
+    await release.promise;
+  };
+  const select = connection.select.bind(connection);
+  vi.spyOn(connection, 'select').mockImplementation(async (sql, params) => {
+    const result = await select(sql, params);
+    await delayReturn(sql);
+    return result;
+  });
+  const execute = connection.execute.bind(connection);
+  vi.spyOn(connection, 'execute').mockImplementation(async (sql, params) => {
+    const result = await execute(sql, params);
+    await delayReturn(sql);
+    return result;
+  });
+  const batch = connection.batch.bind(connection);
+  vi.spyOn(connection, 'batch').mockImplementation(async (statements) => {
+    await batch(statements);
+    await delayReturn(statements.join(' '));
+  });
+  const stalled = operation === 'read' ? stats.getReadingTotals() : stats.recomputeBookTotals(id);
+  await reached.promise;
+  // Advance the acquisition deadline, not the paused SQL. The second window
+  // must persist its page before the first one receives its IPC reply.
+  let now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => (now += 15_001));
+  try {
+    await expect
+      .soft(reader.insertPageEvent(id, { page: 7, startTime: 333, duration: 9, totalPages: 25 }))
+      .resolves.toBeUndefined();
+  } finally {
+    clock.mockRestore();
+    release.resolve();
+    await stalled;
+  }
+  expect((await reader.getEventsForPush(0)).events.map(({ page }) => page)).toEqual([7]);
+});
+
+it('does not return a dirty row when a pull starts just before the native SELECT and rolls back during its reply', async () => {
+  vi.stubGlobal('navigator', Object.create(navigator, { locks: { value: undefined } }));
+  const reader = await otherWindow();
+  const title = "L'été? 'quoted' 📚";
+  const id = await reader.upsertBook({ bookMd5: 'local', title, authors: "O'Neil" });
+  await reader.insertPageEvent(id, { page: 7, startTime: 333, duration: 9, totalPages: 25 });
+  const select = connection.select.bind(connection);
+  const { paused, resume } = pauseAfter('INSERT INTO page_stat_data', () => {});
+  let raced = false;
+  vi.spyOn(connection, 'select').mockImplementation(async (sql, params) => {
+    if (raced || !sql.includes('p.start_time >')) return select(sql, params);
+    raced = true;
+    let current = true;
+    const pull = stats.applyRemoteEvents(
+      [],
+      [{ bookMd5: 'remote', page: 42, startTime: 100, duration: 5, totalPages: 100 }],
+      () => current,
+    );
+    await paused;
+    try {
+      const rows = await select(sql, params);
+      expect(rows.map((row) => row['page'])).not.toContain(42);
+      return rows;
+    } finally {
+      current = false;
+      resume();
+      await pull;
+    }
+  });
+  const result = await reader.getEventsForPush(0);
+  expect(raced).toBe(true);
+  expect(result.events.map(({ page }) => page)).toEqual([7]);
+  expect(result.books).toEqual([{ bookMd5: 'local', title, authors: "O'Neil" }]);
+});
 
 it.each([
   true,
