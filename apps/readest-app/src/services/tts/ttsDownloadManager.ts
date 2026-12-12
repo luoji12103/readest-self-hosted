@@ -10,6 +10,11 @@
 // Items for unattached books stay pending and resume the next time the book
 // is opened — which is also what makes the persisted queue survive restarts.
 
+import {
+  getServerGeneration,
+  isServerGenerationCurrent,
+  type ServerGeneration,
+} from '@/services/customServerConfig';
 import type { TTSDownloadItem } from '@/store/ttsDownloadStore';
 import { useTTSDownloadStore } from '@/store/ttsDownloadStore';
 import type { DownloadChapter } from './downloadChapters';
@@ -26,6 +31,7 @@ const RETRY_DELAY_MS = 10_000;
 
 interface PersistedQueueData {
   schemaVersion?: number;
+  serverId?: string | null;
   items: Record<string, TTSDownloadItem>;
 }
 
@@ -52,7 +58,7 @@ export class TTSDownloadManager {
   // Items waiting out their retry delay.
   #retryWaits = new Map<string, ReturnType<typeof setTimeout>>();
   #isProcessing = false;
-  #loaded = false;
+  #server: ServerGeneration | null = null;
 
   // Bind a book to the session that can download for it. `getController` is
   // re-read per item so a stale closure never outlives the session.
@@ -156,18 +162,19 @@ export class TTSDownloadManager {
   }
 
   private async processQueue(): Promise<void> {
-    if (this.#isProcessing) return;
+    const server = this.#server;
+    if (!server || this.#isProcessing) return;
     this.#isProcessing = true;
     const parkedBooks = new Set<string>();
     try {
-      for (;;) {
+      while (isServerGenerationCurrent(server)) {
         const item = this.#nextPendingItem(parkedBooks);
         if (!item) break;
-        const started = await this.#execute(item);
+        const started = await this.#execute(item, server);
         if (!started) parkedBooks.add(item.bookHash);
       }
     } finally {
-      this.#isProcessing = false;
+      if (this.#server === server) this.#isProcessing = false;
     }
   }
 
@@ -184,7 +191,7 @@ export class TTSDownloadManager {
       .sort((a, b) => a.priority - b.priority || a.createdAt - b.createdAt)[0];
   }
 
-  async #execute(item: TTSDownloadItem): Promise<boolean> {
+  async #execute(item: TTSDownloadItem, server: ServerGeneration): Promise<boolean> {
     const getController = this.#controllers.get(item.bookHash);
     const controller = getController?.();
     const downloader = controller?.getTTSDownloader();
@@ -200,6 +207,7 @@ export class TTSDownloadManager {
       // re-download a section that packed while the item sat in the queue.
       const generation = this.#voiceGenerations.get(item.bookHash) ?? 0;
       const statuses = await controller.getSectionCacheStatuses();
+      if (!isServerGenerationCurrent(server)) return true;
       // The voice changed meanwhile: these statuses (and this downloader)
       // are the old voice's. The item stays pending and runs again.
       if ((this.#voiceGenerations.get(item.bookHash) ?? 0) !== generation) return true;
@@ -256,7 +264,7 @@ export class TTSDownloadManager {
       };
 
       await active.pinReady;
-      if (!isCurrent()) {
+      if (!isCurrent() || !isServerGenerationCurrent(server)) {
         await this.#cancelActive(active);
         return true;
       }
@@ -384,13 +392,32 @@ export class TTSDownloadManager {
   }
 
   #ensureLoaded(): void {
-    if (this.#loaded) return;
-    this.#loaded = true;
+    if (this.#server) return;
+    const server = getServerGeneration();
+    this.#server = server;
+    server.signal.addEventListener(
+      'abort',
+      () => {
+        // A row has no fixed engine: each attempt uses the current voice, which
+        // may now send the chapter to a different Readest server. Keep the cache.
+        for (const active of this.#activeDownloads.values()) {
+          active.abortController.abort();
+          void this.#cancelActive(active);
+        }
+        this.#activeDownloads.clear();
+        for (const id of this.#retryWaits.keys()) this.#clearRetryWait(id);
+        this.#isProcessing = false;
+        this.#server = null;
+        useTTSDownloadStore.setState({ items: {} });
+      },
+      { once: true },
+    );
     try {
       if (typeof localStorage === 'undefined') return;
       const stored = localStorage.getItem(QUEUE_KEY);
       if (!stored) return;
       const data = JSON.parse(stored) as PersistedQueueData;
+      if ((data.serverId ?? null) !== server.authStorageId) return;
       useTTSDownloadStore.getState().restoreItems(data.items ?? {});
     } catch (err) {
       console.error('Failed to load TTS download queue', err);
@@ -398,10 +425,12 @@ export class TTSDownloadManager {
   }
 
   private persist(): void {
+    if (!this.#server || !isServerGenerationCurrent(this.#server)) return;
     try {
       if (typeof localStorage === 'undefined') return;
       const data: PersistedQueueData = {
         schemaVersion: QUEUE_SCHEMA_VERSION,
+        serverId: this.#server.authStorageId,
         items: useTTSDownloadStore.getState().items,
       };
       localStorage.setItem(QUEUE_KEY, JSON.stringify(data));
