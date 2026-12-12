@@ -1,5 +1,6 @@
 import {
   getServerGeneration,
+  isServerGenerationCurrent,
   subscribeBeforeServerSwitch,
   subscribeServerSwitch,
 } from '@/services/customServerConfig';
@@ -39,7 +40,7 @@ export interface VocabularySyncDeps {
 }
 
 export const pullVocabulary = async (deps: VocabularySyncDeps): Promise<void> => {
-  const { signal } = getServerGeneration();
+  const generation = getServerGeneration();
   const pageSize = deps.pageSize ?? MAX_PULL_ROWS;
   // A cursor only means something next to the words it was pulled into: with
   // a missing or unreadable data file, start over.
@@ -51,7 +52,8 @@ export const pullVocabulary = async (deps: VocabularySyncDeps): Promise<void> =>
       : null;
   for (;;) {
     const rows = await deps.pull(since, pageSize);
-    if (signal.aborted) return;
+    // A second window can change shared storage before our abort event arrives.
+    if (!isServerGenerationCurrent(generation)) return;
     if (!rows.length) break;
     useVocabularyStore.getState().applyRemote(rows.map(rowToEntry));
     const last = rows[rows.length - 1]!;
@@ -59,7 +61,7 @@ export const pullVocabulary = async (deps: VocabularySyncDeps): Promise<void> =>
     // Advance only after the page is applied and saved, so an interrupted pull
     // (or the app quitting before the delayed save) resumes from it.
     await useVocabularyStore.getState().flush();
-    if (signal.aborted) return;
+    if (!isServerGenerationCurrent(generation)) return;
     // Compare as times: Postgres hands back `+00:00` where the client writes `Z`.
     if (!saved || saved.userId !== deps.userId || Date.parse(since.ts) >= Date.parse(saved.ts)) {
       deps.setCursor({ userId: deps.userId, ...since });
@@ -72,13 +74,13 @@ export const pullVocabulary = async (deps: VocabularySyncDeps): Promise<void> =>
 
 export const pushVocabulary = async (deps: VocabularySyncDeps): Promise<void> => {
   // Half the server cap keeps a batch of full rows under the request body limit.
-  const { signal } = getServerGeneration();
+  const generation = getServerGeneration();
   const chunk = deps.pushChunk ?? MAX_PUSH_ROWS / 2;
   const dirty = Object.values(useVocabularyStore.getState().entries).filter((e) => e.dirty);
   for (let i = 0; i < dirty.length; i += chunk) {
     const batch = dirty.slice(i, i + chunk);
     const { rows } = await deps.push(batch.map(entryToRow));
-    if (signal.aborted) return;
+    if (!isServerGenerationCurrent(generation)) return;
     const store = useVocabularyStore.getState();
     // Clear dirty first (only on entries unchanged since the snapshot), then
     // fold in the server's merge so it can't re-mark them. Rows the server
@@ -153,19 +155,19 @@ let inFlight: Promise<void> | null = null;
 let rerun = false;
 
 const syncOnce = async (makeDeps: () => Promise<VocabularySyncDeps | null>) => {
-  const { signal } = getServerGeneration();
+  const generation = getServerGeneration();
   try {
     if (!isSyncCategoryEnabled('vocabulary')) return;
     const deps = await makeDeps();
-    if (!deps || signal.aborted) return;
+    if (!deps || !isServerGenerationCurrent(generation)) return;
     // A failed push must not stop this device from receiving other devices' words.
     await pushVocabulary(deps).catch((err) => {
-      if (!signal.aborted) console.warn('[vocabulary] push failed', err);
+      if (isServerGenerationCurrent(generation)) console.warn('[vocabulary] push failed', err);
     });
-    if (signal.aborted) return;
+    if (!isServerGenerationCurrent(generation)) return;
     await pullVocabulary(deps);
   } catch (err) {
-    if (!signal.aborted) console.warn('[vocabulary] sync failed', err);
+    if (isServerGenerationCurrent(generation)) console.warn('[vocabulary] sync failed', err);
   }
 };
 
@@ -177,15 +179,15 @@ export const syncVocabulary = (
     rerun = true;
     return inFlight;
   }
-  const { signal } = getServerGeneration();
+  const generation = getServerGeneration();
   inFlight = (async () => {
     try {
       do {
         rerun = false;
         await syncOnce(makeDeps);
-      } while (rerun && !signal.aborted);
+      } while (rerun && isServerGenerationCurrent(generation));
     } finally {
-      if (!signal.aborted) inFlight = null;
+      if (!generation.signal.aborted) inFlight = null;
     }
   })();
   return inFlight;
