@@ -5,6 +5,7 @@ import { getMigrations } from '@/services/database/migrations';
 import { StatisticsDb } from '@/services/statistics/statisticsDb';
 import { pushStats, pullStats } from '@/services/statistics/statsSync';
 import {
+  clearCustomServerConfig,
   saveCustomServerConfig,
   setCustomServerConfigStorageAdapter,
 } from '@/services/customServerConfig';
@@ -91,6 +92,49 @@ describe('statsSync', () => {
     const book = await stats.getBookByMd5('m');
     expect(book!.total_read_pages).toBe(3); // pages 1, 2, 3 all applied across pages
     expect(await stats.getCursor('pull')).toBe(2000);
+  });
+
+  it('keeps local page writes when a switch rolls back an open pull transaction', async () => {
+    vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
+    const connection = await NodeDatabaseService.open(':memory:');
+    const resume = Promise.withResolvers<void>();
+    try {
+      await migrate(connection, getMigrations('statistics'));
+      const stats = StatisticsDb.from(connection);
+      const id = await stats.upsertBook({ bookMd5: 'local', title: 'Local', authors: '' });
+      const record = (page: number) =>
+        stats.insertPageEvent(id, { page, startTime: page * 100, duration: 5, totalPages: 9 });
+      await record(1);
+      const started = Promise.withResolvers<void>();
+      const execute = connection.execute.bind(connection);
+      vi.spyOn(connection, 'execute').mockImplementation(async (sql, params) => {
+        const result = await execute(sql, params);
+        if (sql === 'BEGIN') {
+          started.resolve();
+          await resume.promise;
+        }
+        return result;
+      });
+      const pull = pullStats(stats, {
+        pullChanges: vi.fn().mockResolvedValue({
+          statBooks: [{ book_hash: 'remote', title: 'Remote', authors: '' }],
+        }),
+      });
+      await started.promise;
+      // Enqueue while BEGIN is open, but don't wait for the write until the pull can finish.
+      const local = record(2);
+      const url = 'https://b.example.test';
+      saveCustomServerConfig({ serverBaseUrl: url, apiBaseUrl: url, fetchedAt: 1 });
+      resume.resolve();
+      await Promise.all([pull, local]);
+      expect(await stats.getBookByMd5('remote')).toBeNull();
+      expect((await stats.getEventsForPush(0)).events.map((event) => event.page)).toEqual([1, 2]);
+    } finally {
+      resume.resolve();
+      await connection.close();
+      clearCustomServerConfig();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('keeps local reading events and discards a late pull after a server switch', async () => {

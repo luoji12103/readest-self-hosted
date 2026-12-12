@@ -54,10 +54,23 @@ function bindLifecycle(): void {
  * leaves this class.
  */
 export class StatisticsDb {
-  // Serializes applyRemoteEvents so two concurrent pulls can't nest BEGINs.
-  private applyRemoteLock: Promise<void> = Promise.resolve();
+  private writeLock: Promise<void> = Promise.resolve();
 
   private constructor(private readonly db: DatabaseService) {}
+
+  // The native lock protects only one statement. Keep other pulls and local
+  // writes out of the entire transaction, or a rollback also erases page turns.
+  private async withWriteLock<T>(write: () => Promise<T>): Promise<T> {
+    const previous = this.writeLock;
+    let release!: () => void;
+    this.writeLock = new Promise<void>((resolve) => (release = resolve));
+    await previous;
+    try {
+      return await write();
+    } finally {
+      release();
+    }
+  }
 
   /** Production entry point — opens + migrates statistics.db (per-tab singleton). */
   static async open(appService: AppService): Promise<StatisticsDb> {
@@ -87,7 +100,7 @@ export class StatisticsDb {
    * WAL back to 0 B. We call this when the tab is hidden so the WAL stays bounded.
    */
   async checkpoint(): Promise<void> {
-    await this.db.execute('PRAGMA wal_checkpoint(TRUNCATE)');
+    await this.withWriteLock(() => this.db.execute('PRAGMA wal_checkpoint(TRUNCATE)'));
   }
 
   /** Checkpoint, close the underlying connection, and reset the singleton. */
@@ -101,7 +114,11 @@ export class StatisticsDb {
     sharedDb = null;
   }
 
-  async upsertBook(book: StatBook): Promise<number> {
+  upsertBook(book: StatBook): Promise<number> {
+    return this.withWriteLock(() => this.upsertBookUnlocked(book));
+  }
+
+  private async upsertBookUnlocked(book: StatBook): Promise<number> {
     const existing = await this.db.select<BookRow>(`SELECT id FROM book WHERE md5 = ? LIMIT 1`, [
       book.bookMd5,
     ]);
@@ -126,9 +143,13 @@ export class StatisticsDb {
     return rows[0]!.id;
   }
 
-  async insertPageEvent(
+  insertPageEvent(idBook: number, e: Omit<PageStatEvent, 'bookMd5'>): Promise<void> {
+    return this.withWriteLock(() => this.insertPageEventUnlocked(idBook, e));
+  }
+
+  private async insertPageEventUnlocked(
     idBook: number,
-    e: { page: number; startTime: number; duration: number; totalPages: number },
+    e: Omit<PageStatEvent, 'bookMd5'>,
   ): Promise<void> {
     await this.db.execute(
       `INSERT INTO page_stat_data (id_book, page, start_time, duration, total_pages)
@@ -139,7 +160,11 @@ export class StatisticsDb {
     );
   }
 
-  async recomputeBookTotals(idBook: number): Promise<void> {
+  recomputeBookTotals(idBook: number): Promise<void> {
+    return this.withWriteLock(() => this.recomputeBookTotalsUnlocked(idBook));
+  }
+
+  private async recomputeBookTotalsUnlocked(idBook: number): Promise<void> {
     await this.db.execute(
       `UPDATE book SET
          total_read_time  = COALESCE((SELECT SUM(duration) FROM page_stat_data WHERE id_book = ?), 0),
@@ -242,7 +267,7 @@ export class StatisticsDb {
       bookMd5,
     ]);
     if (existing[0]) return existing[0].id;
-    return this.upsertBook({ bookMd5, title: bookMd5, authors: '' });
+    return this.upsertBookUnlocked({ bookMd5, title: bookMd5, authors: '' });
   }
 
   /** Events with start_time > cursor, joined to their md5, for pushing. */
@@ -284,16 +309,7 @@ export class StatisticsDb {
     isCurrent: () => boolean = () => true,
   ): Promise<void> {
     if (books.length === 0 && events.length === 0) return;
-    // Serialize against other pulls: the statistics connection is shared across
-    // ReadingStatsTracker instances (split view), and a second concurrent pull
-    // would open a BEGIN inside this one's still-open BEGIN ("cannot start a
-    // transaction within a transaction", Sentry READEST-N). The per-op native
-    // lock can't make this multi-statement transaction atomic on its own.
-    const prev = this.applyRemoteLock;
-    let release!: () => void;
-    this.applyRemoteLock = new Promise<void>((resolve) => (release = resolve));
-    await prev;
-    try {
+    await this.withWriteLock(async () => {
       if (!isCurrent()) return;
       // One transaction for the whole pulled batch: a single commit instead of
       // O(rows) fsyncs, and the apply is atomic (a failed pull leaves no partial
@@ -301,7 +317,7 @@ export class StatisticsDb {
       await this.db.execute('BEGIN');
       try {
         const idByMd5 = new Map<string, number>();
-        for (const b of books) idByMd5.set(b.bookMd5, await this.upsertBook(b));
+        for (const b of books) idByMd5.set(b.bookMd5, await this.upsertBookUnlocked(b));
         // Books referenced only by events (no metadata record) get a placeholder row.
         const touched = new Set<number>();
         for (const e of events) {
@@ -310,18 +326,16 @@ export class StatisticsDb {
             id = await this.ensureBookId(e.bookMd5);
             idByMd5.set(e.bookMd5, id);
           }
-          await this.insertPageEvent(id, e);
+          await this.insertPageEventUnlocked(id, e);
           touched.add(id);
         }
-        for (const id of touched) await this.recomputeBookTotals(id);
+        for (const id of touched) await this.recomputeBookTotalsUnlocked(id);
         await this.db.execute(isCurrent() ? 'COMMIT' : 'ROLLBACK');
       } catch (err) {
         await this.db.execute('ROLLBACK');
         throw err;
       }
-    } finally {
-      release();
-    }
+    });
   }
 
   async getCursor(key: CursorKey): Promise<number> {
@@ -333,10 +347,12 @@ export class StatisticsDb {
   }
 
   async setCursor(key: CursorKey, value: number): Promise<void> {
-    await this.db.execute(
-      `INSERT INTO readest_stat_sync_state (key, value) VALUES (?, ?)
+    await this.withWriteLock(() =>
+      this.db.execute(
+        `INSERT INTO readest_stat_sync_state (key, value) VALUES (?, ?)
        ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-      [key, value],
+        [key, value],
+      ),
     );
   }
 }
