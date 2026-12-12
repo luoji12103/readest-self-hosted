@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { User, AuthError } from '@supabase/supabase-js';
 
@@ -14,8 +15,14 @@ vi.mock('@/utils/supabase', () => ({
   }),
 }));
 
-import { bindAuthRedirect, handleAuthCallback, parseOAuthCallbackUrl } from '@/helpers/auth';
 import {
+  bindAuthRedirect,
+  handleAuthCallback,
+  isAuthRedirectForGeneration,
+  parseOAuthCallbackUrl,
+} from '@/helpers/auth';
+import {
+  clearCustomServerConfig,
   getServerGeneration,
   saveCustomServerConfig,
   setCustomServerConfigStorageAdapter,
@@ -311,6 +318,28 @@ describe('handleAuthCallback', () => {
     expect(window.localStorage.getItem('user')).toBeNull();
     expect(window.localStorage.getItem('lastRedirectAt')).toBeNull();
     expect(window.localStorage.getItem('unrelated')).toBe('keep');
+  });
+
+  it('allows both native GoTrue redirects in Docker while binding callbacks to the active server', () => {
+    const env = readFileSync('../../docker/.env.example', 'utf8');
+    const rules = env.match(/^ADDITIONAL_REDIRECT_URLS=(.*)$/m)?.[1]?.split(',');
+    const bare = 'readest://auth-callback';
+    expect(bindAuthRedirect(bare, getServerGeneration())).toBe(bare);
+    expect(rules).toContain(bare);
+    const server = 'https://custom.example.test';
+    saveCustomServerConfig({ serverBaseUrl: server, apiBaseUrl: server, fetchedAt: 1 });
+    for (const reset of [false, true]) {
+      if (reset) clearCustomServerConfig();
+      const generation = getServerGeneration();
+      const redirect = bindAuthRedirect(bare, generation);
+      expect(redirect).toMatch(/^readest:\/\/auth-callback\?readest-server=[a-f0-9-]+$/);
+      // GoTrue uses gobwas/glob: escape the literal query separator, wildcard only the UUID.
+      expect(rules).toContain(redirect.replace('?', '\\?').replace(generation.authStorageId!, '*'));
+      expect(isAuthRedirectForGeneration(`${redirect}#access_token=example`, generation)).toBe(
+        true,
+      );
+      expect(isAuthRedirectForGeneration(bare, generation)).toBe(false);
+    }
   });
 
   it('rejects a delayed Tauri OAuth callback from a previous server, even without its original generation in memory', async () => {

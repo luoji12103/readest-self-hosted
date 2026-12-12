@@ -104,6 +104,8 @@ Username and password are intentionally not accepted in this compatibility form.
 
 When the effective server, API, Supabase URL, or Supabase public key changes, the client clears local authentication session data and requires the user to sign in again. Saving an equivalent normalized config does not sign the user out. Resetting an active custom server also clears its session.
 
+For native OAuth, allow both `readest://auth-callback` and `readest://auth-callback\?readest-server=*` in GoTrue. After a switch or reset, a bare callback cannot identify which server issued the session. Follow the [Docker upgrade steps](../docker/README.md#native-sign-in-after-switching-servers) before signing in again.
+
 ## Public Fork Boundary
 
 For public forks and GitHub Actions:
