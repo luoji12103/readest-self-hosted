@@ -58,6 +58,9 @@ type Statements = Pick<DatabaseService, 'select'> & {
   execute(sql: string, params: (number | string)[], isCurrent?: () => boolean): Promise<unknown>;
 };
 
+const isNestedBegin = (error: unknown) =>
+  String(error).includes('cannot start a transaction within a transaction');
+
 async function waitForConnection<T>(acquire: () => Promise<T>): Promise<T> {
   const deadline = Date.now() + 30_000;
   for (;;) {
@@ -65,11 +68,7 @@ async function waitForConnection<T>(acquire: () => Promise<T>): Promise<T> {
       return await acquire();
     } catch (error) {
       // Only retry a nested BEGIN. Never roll back the other window's work.
-      if (
-        Date.now() >= deadline ||
-        !String(error).includes('cannot start a transaction within a transaction')
-      )
-        throw error;
+      if (Date.now() >= deadline || !isNestedBegin(error)) throw error;
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
   }
@@ -144,6 +143,21 @@ export class StatisticsDb {
     );
   }
 
+  // The tracker has already drained its events. If another window's pull
+  // outlasts the connection deadline, yield the queue and replay this local
+  // upsert after a pause. A rejected BEGIN never ran the blocked statement.
+  private async record<T>(task: (db: Statements) => Promise<T>): Promise<T> {
+    for (;;) {
+      try {
+        return await this.withAccess(task);
+      } catch (error) {
+        if (!isTauriAppPlatform() || globalThis.navigator?.locks || !isNestedBegin(error))
+          throw error;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+    }
+  }
+
   private async transaction<T>(task: () => Promise<T>, isCurrent = () => true): Promise<T> {
     await waitForConnection(() => this.db.execute('BEGIN'));
     try {
@@ -203,7 +217,7 @@ export class StatisticsDb {
   }
 
   upsertBook(book: StatBook): Promise<number> {
-    return this.withAccess((db) => this.upsertBookUnlocked(book, db));
+    return this.record((db) => this.upsertBookUnlocked(book, db));
   }
 
   private async upsertBookUnlocked(book: StatBook, db: Statements = this.db): Promise<number> {
@@ -232,7 +246,7 @@ export class StatisticsDb {
   }
 
   insertPageEvent(idBook: number, e: Omit<PageStatEvent, 'bookMd5'>): Promise<void> {
-    return this.withAccess((db) => this.insertPageEventUnlocked(idBook, e, db));
+    return this.record((db) => this.insertPageEventUnlocked(idBook, e, db));
   }
 
   private async insertPageEventUnlocked(
@@ -250,7 +264,7 @@ export class StatisticsDb {
   }
 
   recomputeBookTotals(idBook: number): Promise<void> {
-    return this.withAccess((db) => this.recomputeBookTotalsUnlocked(idBook, db));
+    return this.record((db) => this.recomputeBookTotalsUnlocked(idBook, db));
   }
 
   private async recomputeBookTotalsUnlocked(

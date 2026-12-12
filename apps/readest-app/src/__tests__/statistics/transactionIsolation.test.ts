@@ -298,6 +298,52 @@ it.each([
   expect((await stats.getBookByMd5('local'))?.total_read_time).toBe(10);
 });
 
+it.each([
+  'commit',
+  'rollback',
+])('keeps a local page exactly once after a slow remote %s without Web Locks', async (outcome) => {
+  vi.stubGlobal('navigator', Object.create(navigator, { locks: { value: undefined } }));
+  const reader = await otherWindow();
+  const book = { bookMd5: 'local', title: 'Local', authors: '' };
+  await reader.upsertBook(book);
+  const blocked = Promise.withResolvers<void>();
+  let now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const { paused, resume } = pauseAfter('INSERT INTO page_stat_data', () => {
+    // The first rejected BEGIN arrives after the ordinary 30 s deadline.
+    now += 30_500;
+    blocked.resolve();
+  });
+  let current = true;
+  const pull = stats.applyRemoteEvents(
+    [{ bookMd5: 'remote', title: 'Remote', authors: 'Alice' }],
+    [{ bookMd5: 'remote', page: 42, startTime: 100, duration: 5, totalPages: 100 }],
+    () => current,
+  );
+  await paused;
+  const local = (async () => {
+    const id = await reader.upsertBook(book);
+    await reader.insertPageEvent(id, { page: 7, startTime: 333, duration: 9, totalPages: 25 });
+    await reader.recomputeBookTotals(id);
+  })();
+  try {
+    await Promise.race([blocked.promise, local]);
+    current = outcome === 'commit';
+  } finally {
+    resume();
+    await Promise.allSettled([pull, local]);
+    clock.mockRestore();
+  }
+  await expect(pull).resolves.toBeUndefined();
+  await expect.soft(local).resolves.toBeUndefined();
+  const { events } = await reader.getEventsForPush(0);
+  expect(events.map(({ page }) => page)).toEqual(current ? [42, 7] : [7]);
+  expect(await reader.getBookByMd5('local')).toMatchObject({
+    total_read_pages: 1,
+    total_read_time: 9,
+  });
+});
+
 it('commits a page delivered before its book metadata without re-entering the transaction', async () => {
   const pullChanges = vi
     .fn()
