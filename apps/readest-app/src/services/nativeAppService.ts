@@ -559,13 +559,14 @@ export const nativeFileSystem: FileSystem = {
     await readDirRecursively(fp, '', entries, fileList);
     return fileList;
   },
-  async exists(path: string, base: BaseDir) {
+  async exists(path: string, base: BaseDir, options?: { throwOnError?: boolean }) {
     const { fp, baseDir } = this.resolvePath(path, base);
 
     try {
       const res = await exists(fp, baseDir ? { baseDir } : undefined);
       return res;
-    } catch {
+    } catch (error) {
+      if (options?.throwOnError) throw error;
       return false;
     }
   },

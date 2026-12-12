@@ -3,7 +3,7 @@ import { Book } from '@/types/book';
 import { getLibraryFilename } from '@/utils/book';
 import { pendingBookImports } from './bookImportChanges';
 import { withLibraryLock } from './libraryLock';
-import { safeLoadJSON, safeSaveJSON } from './persistence';
+import { loadJSONFile, safeLoadJSON, safeSaveJSON } from './persistence';
 
 const COVER_CONCURRENCY = 20;
 
@@ -52,6 +52,20 @@ function sameVersion(stored?: Book, before?: Book): boolean {
   );
 }
 
+// Loading the UI can recover from a backup or show an empty shelf. A merge
+// must never use that fallback to overwrite an unreadable, newer index.
+async function loadLibraryForMerge(fs: FileSystem, filename: string): Promise<Book[]> {
+  for (const path of [filename, `${filename}.bak`]) {
+    const result = await loadJSONFile(fs, path, 'Books');
+    if (result.success) {
+      if (!Array.isArray(result.data)) throw new Error(`Invalid library index: ${path}`);
+      return result.data;
+    }
+    if (await fs.exists(path, 'Books', { throwOnError: true })) throw result.error;
+  }
+  return [];
+}
+
 export async function saveLibraryBooks(
   fs: FileSystem,
   books: Book[],
@@ -67,10 +81,7 @@ export async function saveLibraryBooks(
   await withLibraryLock(filename, async () => {
     const check = options?.assertCurrent;
     check?.();
-    const existing =
-      options?.replace && !check
-        ? []
-        : await safeLoadJSON<Book[]>(fs, filename, 'Books', [], check);
+    const existing = options?.replace && !check ? [] : await loadLibraryForMerge(fs, filename);
     const guard = check && { assertCurrent: check, previous: existing };
     if (options?.replace) {
       await safeSaveJSON(fs, filename, 'Books', incoming, guard);

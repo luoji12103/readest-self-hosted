@@ -73,7 +73,7 @@ export interface FileSystem {
   readDir(path: string, base: BaseDir, extensions?: string[]): Promise<FileItem[]>;
   createDir(path: string, base: BaseDir, recursive?: boolean): Promise<void>;
   removeDir(path: string, base: BaseDir, recursive?: boolean): Promise<void>;
-  exists(path: string, base: BaseDir): Promise<boolean>;
+  exists(path: string, base: BaseDir, options?: { throwOnError?: boolean }): Promise<boolean>;
   stats(path: string, base: BaseDir): Promise<FileInfo>;
   getPrefix(base: BaseDir): Promise<string>;
 }

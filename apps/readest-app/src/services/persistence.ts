@@ -1,6 +1,6 @@
 import { FileSystem, BaseDir } from '@/types/system';
 
-async function loadJSONFile(
+export async function loadJSONFile(
   fs: FileSystem,
   path: string,
   base: BaseDir,
@@ -30,7 +30,6 @@ export async function safeLoadJSON<T>(
   filename: string,
   base: BaseDir,
   defaultValue: T,
-  assertCurrent?: () => void,
 ): Promise<T> {
   const backupFilename = `${filename}.bak`;
 
@@ -41,7 +40,6 @@ export async function safeLoadJSON<T>(
 
   const backupResult = await loadJSONFile(fs, backupFilename, base);
   if (backupResult.success) {
-    assertCurrent?.();
     try {
       const backupData = JSON.stringify(backupResult.data, null, 2);
       await fs.writeFile(filename, base, backupData);

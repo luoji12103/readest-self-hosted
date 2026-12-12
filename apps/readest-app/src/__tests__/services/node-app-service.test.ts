@@ -1,7 +1,9 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
-import { NodeAppService } from '@/services/nodeAppService';
+import { NodeAppService, nodeFileSystem } from '@/services/nodeAppService';
+import { useLibraryStore } from '@/store/libraryStore';
+import type { Book } from '@/types/book';
 import { fsTests } from './suites/fs-tests';
 import { libraryTests } from './suites/library-tests';
 import { bookTests } from './suites/book-tests';
@@ -86,6 +88,63 @@ describe('NodeAppService', () => {
     expect(settingsPrefix).toBeTruthy();
     expect(path.isAbsolute(settingsPrefix)).toBe(true);
     expect(settingsPrefix.toLowerCase()).toContain('readest');
+  });
+
+  const book: Book = {
+    hash: 'oldhash',
+    format: 'EPUB',
+    title: 'Original',
+    author: 'Test',
+    createdAt: 1,
+    updatedAt: 1,
+  };
+
+  it('preserves both indexes when a single-book edit cannot read the shelf', async () => {
+    const other = { ...book, hash: 'other', title: 'User title', groupName: 'User group' };
+    const initial = [book, other];
+    const paths = ['library.json', 'library.json.bak'];
+    const original = JSON.stringify(initial, null, 2);
+    for (const path of paths) await service.writeFile(path, 'Books', original);
+    useLibraryStore.getState().setLibrary(initial);
+    const read = nodeFileSystem.readFile.bind(nodeFileSystem);
+    const failures = new Set(paths);
+    const reads = vi
+      .spyOn(nodeFileSystem, 'readFile')
+      .mockImplementation(async (path, base, mode) => {
+        if (failures.delete(path)) throw new Error('temporary EIO');
+        return read(path, base, mode);
+      });
+    const writes = vi.spyOn(nodeFileSystem, 'writeFile');
+    const edit = () =>
+      useLibraryStore.getState().updateBook(
+        { getAppService: async () => service },
+        {
+          ...book,
+          title: 'Edited',
+          updatedAt: 3,
+        },
+      );
+    try {
+      await expect.soft(edit()).rejects.toThrow('temporary EIO');
+      expect.soft(writes).not.toHaveBeenCalled();
+      for (const path of paths) expect.soft(await read(path, 'Books', 'text')).toBe(original);
+      reads.mockRestore();
+      expect.soft(await service.loadLibraryBooks()).toMatchObject(initial);
+      await edit();
+      expect(await service.loadLibraryBooks()).toMatchObject([{ title: 'Edited' }, other]);
+    } finally {
+      reads.mockRestore();
+      writes.mockRestore();
+      useLibraryStore.getState().setLibrary([]);
+    }
+  });
+
+  it('creates both indexes on the first incremental save to an empty library', async () => {
+    await service.saveLibraryBooks([book], { changedHashes: new Set([book.hash]) });
+    for (const path of ['library.json', 'library.json.bak']) {
+      expect(JSON.parse(String(await service.readFile(path, 'Books', 'text')))).toEqual([book]);
+    }
+    expect(await service.loadLibraryBooks()).toMatchObject([book]);
   });
 
   fsTests(() => service);
