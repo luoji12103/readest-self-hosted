@@ -13,11 +13,15 @@ export const fetchWithTimeout = (url: string, options: RequestInit = {}, timeout
 export const fetchWithSession = async (url: string, options: RequestInit, timeout?: number) => {
   const generation = getServerGeneration();
   // Timers and long-poll loops can retain a URL computed before a switch.
-  if (
-    process.env['NEXT_PUBLIC_APP_PLATFORM'] === 'tauri' &&
-    new URL(url).origin !== new URL(getAPIBaseUrl()).origin
-  ) {
-    throw new Error('Request belongs to a different server');
+  if (process.env['NEXT_PUBLIC_APP_PLATFORM'] === 'tauri') {
+    const target = new URL(url);
+    const api = new URL(getAPIBaseUrl());
+    if (
+      target.origin !== api.origin ||
+      (target.pathname !== api.pathname && !target.pathname.startsWith(`${api.pathname}/`))
+    ) {
+      throw new Error('Request belongs to a different server');
+    }
   }
   const token = await getAccessToken();
   if (!isServerGenerationCurrent(generation))

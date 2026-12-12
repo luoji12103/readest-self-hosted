@@ -124,6 +124,33 @@ describe('fetchWithAuth', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it('only sends a native session to the active API origin and path segment', async () => {
+    vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
+    vi.stubEnv('API_BASE_URL', 'https://example.test/b');
+    vi.mocked(getAccessToken).mockResolvedValue('session-b');
+    mockFetch.mockResolvedValue(new Response('OK'));
+
+    for (const url of [
+      'https://other.test/b/api/jobs',
+      'https://example.test/a/api/jobs',
+      'https://example.test/b/api-old/jobs',
+      'https://example.test/b/api/../../a/api/jobs',
+    ]) {
+      await expect(fetchWithAuth(url, {})).rejects.toThrow('different server');
+    }
+    expect(getAccessToken).not.toHaveBeenCalled();
+    expect(mockFetch).not.toHaveBeenCalled();
+
+    for (const path of ['/b/api', '/b/api/jobs?next=/a/api']) {
+      await fetchWithAuth(`https://example.test${path}`, {});
+      expect(mockFetch).toHaveBeenLastCalledWith(
+        `https://example.test${path}`,
+        expect.objectContaining({ headers: { Authorization: 'Bearer session-b' } }),
+      );
+    }
   });
 
   it('throws when not authenticated (no token)', async () => {
