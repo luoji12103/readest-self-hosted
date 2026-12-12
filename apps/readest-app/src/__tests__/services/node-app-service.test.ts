@@ -139,6 +139,68 @@ describe('NodeAppService', () => {
     }
   });
 
+  it('keeps the only good index when a backup write fails after truncation', async () => {
+    const other = { ...book, hash: 'other', title: 'User title', groupName: 'User group' };
+    const shelf = [book, other];
+    await service.writeFile('library.json.bak', 'Books', JSON.stringify(shelf));
+    useLibraryStore.getState().setLibrary(shelf);
+    const write = nodeFileSystem.writeFile.bind(nodeFileSystem);
+    const fault = vi
+      .spyOn(nodeFileSystem, 'writeFile')
+      .mockImplementation(async (file, base, data) => {
+        if (file === 'library.json.bak') {
+          const fd = await fsp.open(await service.resolveFilePath(file, base), 'w');
+          await fd.close();
+          throw new Error('EIO after truncation');
+        }
+        await write(file, base, data);
+      });
+    const edit = () =>
+      useLibraryStore
+        .getState()
+        .updateBook(
+          { getAppService: async () => service },
+          { ...book, title: 'Edited', updatedAt: 2 },
+        );
+    try {
+      await expect(edit()).rejects.toThrow('EIO after truncation');
+      fault.mockRestore();
+      expect(await service.loadLibraryBooks()).toMatchObject(shelf);
+      await edit();
+      expect(await service.loadLibraryBooks()).toMatchObject([{ title: 'Edited' }, other]);
+    } finally {
+      fault.mockRestore();
+      useLibraryStore.getState().setLibrary([]);
+    }
+  });
+
+  it.each(['failed', 'cancelled'])('preserves the only backup on %s recovery', async (mode) => {
+    const original = JSON.stringify([book]);
+    await service.writeFile('library.json.bak', 'Books', original);
+    const write = nodeFileSystem.writeFile.bind(nodeFileSystem);
+    let cancelled = false;
+    const fault = vi
+      .spyOn(nodeFileSystem, 'writeFile')
+      .mockImplementation(async (file, base, data) => {
+        if (file === 'library.json' && mode === 'failed') throw new Error('restore failed');
+        await write(file, base, data);
+        cancelled = mode === 'cancelled';
+      });
+    try {
+      await expect(
+        service.saveLibraryBooks([{ ...book, title: 'Edited' }], {
+          assertCurrent: () => {
+            if (cancelled) throw new Error('restore cancelled');
+          },
+        }),
+      ).rejects.toThrow(`restore ${mode}`);
+      expect(fault.mock.calls.map(([file]) => file)).toEqual(['library.json']);
+      expect(await service.readFile('library.json.bak', 'Books', 'text')).toBe(original);
+    } finally {
+      fault.mockRestore();
+    }
+  });
+
   it('creates both indexes on the first incremental save to an empty library', async () => {
     await service.saveLibraryBooks([book], { changedHashes: new Set([book.hash]) });
     for (const path of ['library.json', 'library.json.bak']) {

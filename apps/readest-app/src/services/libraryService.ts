@@ -54,11 +54,21 @@ function sameVersion(stored?: Book, before?: Book): boolean {
 
 // Loading the UI can recover from a backup or show an empty shelf. A merge
 // must never use that fallback to overwrite an unreadable, newer index.
-async function loadLibraryForMerge(fs: FileSystem, filename: string): Promise<Book[]> {
+async function loadLibraryForMerge(
+  fs: FileSystem,
+  filename: string,
+  assertCurrent?: () => void,
+): Promise<Book[]> {
   for (const path of [filename, `${filename}.bak`]) {
     const result = await loadJSONFile(fs, path, 'Books');
     if (result.success) {
       if (!Array.isArray(result.data)) throw new Error(`Invalid library index: ${path}`);
+      if (path !== filename) {
+        // The main file is confirmed missing. Restore the committed shelf before
+        // safeSaveJSON can truncate its only remaining copy.
+        assertCurrent?.();
+        await fs.writeFile(filename, 'Books', JSON.stringify(result.data));
+      }
       return result.data;
     }
     if (await fs.exists(path, 'Books', { throwOnError: true })) throw result.error;
@@ -81,7 +91,8 @@ export async function saveLibraryBooks(
   await withLibraryLock(filename, async () => {
     const check = options?.assertCurrent;
     check?.();
-    const existing = options?.replace && !check ? [] : await loadLibraryForMerge(fs, filename);
+    const existing =
+      options?.replace && !check ? [] : await loadLibraryForMerge(fs, filename, check);
     const guard = check && { assertCurrent: check, previous: existing };
     if (options?.replace) {
       await safeSaveJSON(fs, filename, 'Books', incoming, guard);
