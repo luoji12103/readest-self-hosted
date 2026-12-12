@@ -1,3 +1,4 @@
+import { installLocks, removeLocks } from '../helpers/libraryLocks';
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { useInboxDrainer } from '@/hooks/useInboxDrainer';
@@ -68,18 +69,6 @@ const oldBook: Book = {
 };
 const oldConfig = JSON.stringify({ location: 'page-42', booknotes: [{ id: '1', cfi: 'abc' }] });
 
-function installLocks() {
-  const active = new Map<string, Promise<unknown>>();
-  const request = (name: string, task: () => Promise<unknown>) => {
-    const next = (active.get(name) ?? Promise.resolve()).then(task, task);
-    active.set(name, next);
-    return next.finally(() => {
-      if (active.get(name) === next) active.delete(name);
-    });
-  };
-  vi.stubGlobal('navigator', Object.create(navigator, { locks: { value: { request } } }));
-}
-
 beforeEach(() => {
   installLocks();
   vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
@@ -96,7 +85,7 @@ afterEach(() => {
   syncState.syncedBooks = null;
   clearCustomServerConfig();
   useLibraryStore.getState().setLibrary([]);
-  vi.unstubAllGlobals();
+  removeLocks();
   vi.unstubAllEnvs();
   vi.clearAllMocks();
 });
@@ -107,6 +96,7 @@ function startImport(pauseAt?: string) {
   const pause = async (phase: string) => {
     if (phase !== pauseAt) return;
     started.resolve();
+    pauseAt = undefined;
     await resume.promise;
   };
   open.mockImplementation(async () => {
@@ -549,4 +539,77 @@ it.each([
     persist(fs, [{ ...oldBook, updatedAt: 101 }], { requirePersisted: true, restored }),
   ).rejects.toThrow('Library changed');
   expect(JSON.parse(String(files.get('library.json')))).toEqual(original);
+});
+
+it('merges a note saved on the surviving edition while its cover was loading', async () => {
+  const survivor = { ...oldBook, hash: 'new-hash' };
+  const books = [survivor, { ...oldBook }];
+  useLibraryStore.getState().setLibrary(books);
+  const { files, fs, pending, started, resume } = startImport('cover');
+  files.set('library.json', JSON.stringify(books));
+  files.set('new-hash/config.json', oldConfig);
+  files.set('new-hash/Same Book.epub', 'new bytes');
+  await started.promise;
+  await saveBookConfig(fs, survivor, lateConfig);
+  const readNotes = () => JSON.parse(String(files.get('new-hash/config.json'))).booknotes;
+  expect(readNotes()).toEqual(lateConfig.booknotes);
+  resume.resolve();
+  await pending;
+  expect(readNotes()).toEqual(lateConfig.booknotes);
+  expect(diskHashes(files)).toEqual(['new-hash']);
+});
+
+it('retains the source if a second window can save after the final read without Web Locks', async () => {
+  removeLocks();
+  const { files, fs, pending, started, resume, events } = startImport('write library.json');
+  await started.promise;
+  vi.resetModules();
+  const reader = await import('@/services/bookService');
+  const read = fs.readFile;
+  const paused = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  fs.readFile = async (path, base, mode) => {
+    const value = await read(path, base, mode);
+    if (path === 'oldhash/config.json') {
+      paused.resolve();
+      await release.promise;
+    }
+    return value;
+  };
+  resume.resolve();
+  // The conservative path skips the final read entirely.
+  await Promise.race([pending, paused.promise]);
+  await reader.saveBookConfig(fs, oldBook, lateConfig);
+  release.resolve();
+  await pending;
+  expect(events).toEqual(['saved']);
+  expect(files.get('oldhash/Same Book.epub')).toBe('previous');
+  expect(JSON.parse(String(files.get('oldhash/config.json'))).booknotes).toEqual(
+    lateConfig.booknotes,
+  );
+});
+
+it('keeps ordinary import sources too when there is no cross-window lock', async () => {
+  removeLocks();
+  const { files, events } = startImport('manual');
+  await importFromSend();
+  expect(events).toEqual(['saved']);
+  expect(files.get('oldhash/Same Book.epub')).toBe('previous');
+  expect(diskHashes(files)).toEqual(['new-hash']);
+});
+
+it('serializes a second window save behind the final migration write', async () => {
+  const blocked = Promise.withResolvers<void>();
+  installLocks(blocked.resolve);
+  const { files, fs, pending, started, resume } = startImport('write new-hash/config.json');
+  await started.promise;
+  vi.resetModules();
+  const reader = await import('@/services/bookService');
+  const saving = reader.saveBookConfig(fs, { ...oldBook, hash: 'new-hash' }, lateConfig);
+  await Promise.race([blocked.promise, saving]);
+  resume.resolve();
+  await Promise.all([pending, saving]);
+  expect(JSON.parse(String(files.get('new-hash/config.json'))).booknotes).toEqual(
+    lateConfig.booknotes,
+  );
 });

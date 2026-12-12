@@ -1,4 +1,5 @@
 import { pendingBookImports } from './bookImportChanges';
+import { syncBookConfigForCurrentServer } from './sync/syncServerState';
 import { withLibraryLock } from './libraryLock';
 import { SystemSettings } from '@/types/settings';
 import { FileSystem, AppPlatform, BaseDir, OsPlatform } from '@/types/system';
@@ -376,7 +377,6 @@ export async function computeCoverHash(fs: FileSystem, book: Book): Promise<stri
 
 interface BookMergeResult {
   configData?: string;
-  duplicates: Book[];
   audiobookSourceHash?: string;
 }
 
@@ -415,28 +415,14 @@ const migratePairedAudiobook = async (
   }
 };
 
-/**
- * Merge duplicate book entries that share the same metaHash and format as `book`,
- * or its stable hash when given (a calibre/pandoc build re-mints its uuid, so
- * two versions of one book differ in metaHash; issue #5959).
- * Finds all other matching books in the array, selects the base config with the
- * largest reading progress page number, merges booknotes from all configs
- * (deduplicating by id, latest updatedAt wins), and returns the duplicates for
- * importBook to retire after the merged config is durable.
- *
- * Cleanup is deliberately deferred to importBook: the merged config and any
- * paired audio must be durable in the survivor directory before a duplicate
- * directory can be removed.
- */
-export async function mergeBooks(
-  fs: FileSystem,
+// Resolve duplicates by identity before an in-place import changes the hash.
+function findDuplicates(
   books: Book[],
   book: Book,
   lookupIndex?: BookLookupIndex,
   stableHash?: string,
-  sourceConfigs?: Map<string, string>,
-): Promise<BookMergeResult | undefined> {
-  if (!book.metaHash) return undefined;
+): Book[] {
+  if (!book.metaHash) return [];
 
   const metaKey = `${book.metaHash}:${book.format}`;
   const stableKey = stableHash ? `${stableHash}:${book.format}` : undefined;
@@ -450,22 +436,23 @@ export async function mergeBooks(
           b.format === book.format &&
           (b.metaHash === book.metaHash || (!!stableHash && getStableBookHash(b) === stableHash)),
       );
-  const duplicates = [...new Set(candidates)].filter((b) => !b.deletedAt && b !== book);
-  if (duplicates.length === 0) return undefined;
+  return [...new Set(candidates)].filter((b) => !b.deletedAt && b !== book);
+}
 
-  const allCandidates = [book, ...duplicates];
+// Read the survivor under its config lock, after cover I/O. A re-key can also
+// land on an unindexed directory left behind by an earlier interrupted import.
+async function mergeBooks(
+  fs: FileSystem,
+  candidates: Book[],
+  sourceConfigs: Map<string, string>,
+): Promise<BookMergeResult> {
   const configs: Array<{ book: Book; config: Partial<BookConfig> }> = [];
-  for (const candidate of allCandidates) {
+  for (const candidate of candidates) {
     const configPath = getConfigFilename(candidate);
-    if (await fs.exists(configPath, 'Books')) {
-      try {
-        const str = (await fs.readFile(configPath, 'Books', 'text')) as string;
-        configs.push({ book: candidate, config: JSON.parse(str) });
-        sourceConfigs?.set(configPath, str);
-      } catch {
-        /* ignore corrupt configs */
-      }
-    }
+    if (!(await fs.exists(configPath, 'Books'))) continue;
+    const str = (await fs.readFile(configPath, 'Books', 'text')) as string;
+    configs.push({ book: candidate, config: JSON.parse(str) });
+    sourceConfigs.set(configPath, str);
   }
 
   let mergedConfigData: string | undefined;
@@ -504,7 +491,7 @@ export async function mergeBooks(
     mergedConfigData = serializeRawConfig(base);
   }
 
-  return { configData: mergedConfigData, duplicates, audiobookSourceHash };
+  return { configData: mergedConfigData, audiobookSourceHash };
 }
 
 // --- Book Import ---
@@ -782,9 +769,8 @@ export async function importBook(
     }
 
     // Aggregate all books with same metaHash and format, deduplicating into one entry
-    const sourceConfigs = staged ? new Map<string, string>() : undefined;
-    let bestConfigData: string | undefined;
-    let mergeResult: BookMergeResult | undefined;
+    const sourceConfigs = new Map<string, string>();
+    let duplicates: Book[] = [];
     if (!transient && metaHash) {
       if (!existingBook) {
         const metaKey = `${metaHash}:${format}`;
@@ -814,17 +800,7 @@ export async function importBook(
       // One book, last import wins: re-importing a retired version un-deletes
       // its row above, and the live version is merged into it here.
       if (existingBook) {
-        // mergeBooks excludes the matched row by identity, not by hash.
-        mergeResult = await mergeBooks(
-          fs,
-          books,
-          matchedBook ?? existingBook,
-          lookupIndex,
-          stableHash,
-          sourceConfigs,
-        );
-        if (staged && !staged.isCurrent()) return null;
-        bestConfigData = mergeResult?.configData;
+        duplicates = findDuplicates(books, matchedBook ?? existingBook, lookupIndex, stableHash);
       }
     }
 
@@ -1059,32 +1035,22 @@ export async function importBook(
           indexBookKeys(lookupIndex, book, book.metaHash, stableHash);
         }
       }
-    } else if (metaHashMatch && oldBookDir && oldBookDir !== getDir(book)) {
-      // Migrate config from old directory to new directory, updating bookHash and metaHash
-      // Use aggregated best config when available from deduplication
-      if (bestConfigData) {
-        const config = await prepareConfig(bestConfigData, mergeResult?.audiobookSourceHash);
-        if (staged && !staged.isCurrent()) return null;
-        await fs.writeFile(getConfigFilename(book), 'Books', serializeRawConfig(config));
-      } else {
-        const oldConfigPath = `${oldBookDir}/config.json`;
-        if (await fs.exists(oldConfigPath, 'Books')) {
-          const configData = (await fs.readFile(oldConfigPath, 'Books', 'text')) as string;
-          if (staged && !staged.isCurrent()) return null;
-          sourceConfigs?.set(oldConfigPath, configData);
-          const config = await prepareConfig(configData, oldBookDir);
-          if (staged && !staged.isCurrent()) return null;
-          await fs.writeFile(getConfigFilename(book), 'Books', serializeRawConfig(config));
-        } else {
-          if (staged && !staged.isCurrent()) return null;
-          await saveBookConfigFn(book, INIT_BOOK_CONFIG);
-        }
-      }
-    } else if (bestConfigData) {
-      // Exact hash match with duplicates removed — adopt the best config
-      const config = await prepareConfig(bestConfigData, mergeResult?.audiobookSourceHash);
-      if (staged && !staged.isCurrent()) return null;
-      await fs.writeFile(getConfigFilename(book), 'Books', serializeRawConfig(config));
+    } else if (oldBookDir || duplicates.length) {
+      const path = getConfigFilename(book);
+      await withLibraryLock(path, async () => {
+        if (staged && !staged.isCurrent()) return;
+        const candidates = [book];
+        if (oldBookDir && oldBookDir !== book.hash) candidates.push({ ...book, hash: oldBookDir });
+        candidates.push(...duplicates);
+        const { configData, audiobookSourceHash } = await mergeBooks(fs, candidates, sourceConfigs);
+        if (staged && !staged.isCurrent()) return;
+        if (!configData && !oldBookDir) return;
+        const config = configData
+          ? await prepareConfig(configData, audiobookSourceHash)
+          : syncBookConfigForCurrentServer(INIT_BOOK_CONFIG);
+        if (staged && !staged.isCurrent()) return;
+        await fs.writeFile(path, 'Books', serializeRawConfig(config));
+      });
     }
 
     // Past this point the target book/config is authoritative. A later cleanup
@@ -1111,7 +1077,7 @@ export async function importBook(
     // hash directories can now be retired without leaving a surviving config
     // pointing at files that were just deleted.
     const cleanupDirectories = new Set<string>();
-    for (const duplicate of mergeResult?.duplicates ?? []) {
+    for (const duplicate of duplicates) {
       // Stamp updatedAt too, or the retirement loses row-level LWW at peers.
       const now = Date.now();
       if (staged) staged.retiredBooks.push({ ...duplicate, deletedAt: now, updatedAt: now });
@@ -1123,22 +1089,21 @@ export async function importBook(
     }
     cleanupDirectories.delete(getDir(book));
     const cleanup = async () => {
+      // A per-window queue cannot exclude a save from another WebView between
+      // the final comparison and recursive deletion. Keep the source instead.
+      if (!globalThis.navigator?.locks) return;
       for (const directory of cleanupDirectories) {
         try {
           if (!(await fs.exists(directory, 'Books'))) continue;
-          if (!staged) {
-            await fs.removeDir(directory, 'Books', true);
-            continue;
-          }
           // A reader in another window can save after migration. Keep the
           // whole source (including paired audio) if its config has changed.
           const path = `${directory}/config.json`;
           await withLibraryLock(path, async () => {
-            if (!staged.isCurrent()) return;
+            if (staged && !staged.isCurrent()) return;
             const current = (await fs.exists(path, 'Books'))
               ? await fs.readFile(path, 'Books', 'text')
               : undefined;
-            if (current !== sourceConfigs?.get(path) || !staged.isCurrent()) return;
+            if (current !== sourceConfigs.get(path) || (staged && !staged.isCurrent())) return;
             await fs.removeDir(directory, 'Books', true);
           });
         } catch (error) {
@@ -1201,9 +1166,9 @@ export async function importBook(
     if (existingBook) existingBook.coverImageUrl = book.coverImageUrl;
 
     const survivor = existingBook || book;
-    if (!staged && (retiredTombstone || mergeResult || restored)) {
+    if (!staged && (retiredTombstone || duplicates.length || restored)) {
       const previous = pendingBookImports.get(survivor);
-      const retired = [...(previous?.retired ?? []), ...(mergeResult?.duplicates ?? [])];
+      const retired = [...(previous?.retired ?? []), ...duplicates];
       if (retiredTombstone) retired.push(retiredTombstone);
       pendingBookImports.set(survivor, { retired, restored: restored ?? previous?.restored });
     }

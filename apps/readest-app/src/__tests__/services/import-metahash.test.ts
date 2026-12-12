@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { installLocks, removeLocks } from '../helpers/libraryLocks';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Book } from '@/types/book';
 import { getMetadataHash } from '@/utils/book';
 import { transformBookFromDB, transformBookToDB } from '@/utils/transform';
@@ -35,6 +36,11 @@ vi.mock('@/libs/storage', () => ({
 import { BaseAppService } from '@/services/appService';
 import { WebAppService } from '@/services/webAppService';
 import { buildBookLookupIndex, refreshBookMetadata } from '@/services/bookService';
+
+// Directory cleanup requires a cross-window lock. The no-lock and competing
+// reader cases exercise the full import path in inbox-import-server-switch.
+beforeEach(() => installLocks());
+afterEach(removeLocks);
 
 // Concrete test subclass of BaseAppService with mocked fs
 class TestAppService extends BaseAppService {
