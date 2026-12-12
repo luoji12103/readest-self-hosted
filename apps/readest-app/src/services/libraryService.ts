@@ -43,8 +43,10 @@ export async function saveLibraryBooks(
   books: Book[],
   options?: SaveLibraryBooksOptions,
 ): Promise<void> {
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  const incoming = books.map(({ coverImageUrl, ...rest }) => rest);
+  const changed = options?.changedHashes;
+  const rows =
+    changed && !options?.replace ? books.filter((book) => changed.has(book.hash)) : books;
+  const incoming = rows.map(({ coverImageUrl: _coverImageUrl, ...rest }) => rest);
 
   const filename = getLibraryFilename();
   await withLibraryLock(filename, async () => {

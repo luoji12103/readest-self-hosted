@@ -79,6 +79,8 @@ export interface FileSystem {
 }
 
 export interface SaveLibraryBooksOptions {
+  /** Only these rows in the supplied shelf were edited by the caller. */
+  changedHashes?: ReadonlySet<string>;
   /** Recheck the source generation and rows immediately before each file write. */
   assertCurrent?: () => void;
   /** Rows used to prepare an inbox replacement before asynchronous parsing. */

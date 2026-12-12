@@ -179,7 +179,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       hashIndex: buildHashIndex(newLibrary),
       visibleLibrary: newLibrary.filter((b) => !b.deletedAt),
     });
-    if (idx !== undefined) await appService.saveLibraryBooks([book]);
+    await appService.saveLibraryBooks(newLibrary, { changedHashes: new Set([book.hash]) });
   },
   updateBooks: async (envConfig: EnvConfigType, books: Book[], options?: UpdateBooksOptions) => {
     if (!books?.length) return;
@@ -215,7 +215,9 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     get().setLibrary(newLibrary);
     if (!options?.skipSave && !options?.requirePersisted) {
       const appService = await envConfig.getAppService();
-      await appService.saveLibraryBooks(libraryLoaded ? books : newLibrary);
+      await appService.saveLibraryBooks(newLibrary, {
+        changedHashes: new Set(books.map((book) => book.hash)),
+      });
     }
   },
 
