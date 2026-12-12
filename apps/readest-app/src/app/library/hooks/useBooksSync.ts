@@ -241,10 +241,13 @@ export const useBooksSync = () => {
     const syncedByHash = new Map(cloudBooks.map((book) => [book.hash, book]));
     // Cover downloads populate fields on their input books. Work on copies so
     // an interrupted merge can't mutate the device's live library by reference.
-    const liveLibrary = useLibraryStore
-      .getState()
-      .library.map((book) => (bookHashesInSynced.has(book.hash) ? { ...book } : book));
-    const oldBooks = liveLibrary.filter((book) => bookHashesInSynced.has(book.hash));
+    const originals = new Map(
+      useLibraryStore
+        .getState()
+        .library.filter((book) => bookHashesInSynced.has(book.hash))
+        .map((book) => [book.hash, { ...book }]),
+    );
+    const oldBooks = Array.from(originals.values(), (book) => ({ ...book }));
     // Books whose cover must be (re)fetched: never-downloaded, or a newer cover
     // edit arrived from another device (issue #4544). Captured before the
     // download loop so the post-download merge can still tell which covers were
@@ -328,12 +331,37 @@ export const useBooksSync = () => {
       if (!isServerGenerationCurrent(generation)) return;
     }
 
-    // setLibrary retains this array and builds indexes from it. Keep it private
-    // until every cover is ready, so a late batch can't mutate a published shelf.
-    const updatedLibrary = await Promise.all(liveLibrary.map(processOldBook));
-    if (!isServerGenerationCurrent(generation)) return;
+    // Rebase each completed batch, including the old-book refresh, on the
+    // current shelf. Never append to an array already held by the store.
+    const publish = async (batch: Book[]) => {
+      if (!isServerGenerationCurrent(generation)) return;
+      const latest = new Map(useLibraryStore.getState().library.map((book) => [book.hash, book]));
+      const changes: Book[] = [];
+      for (const book of batch) {
+        const before = originals.get(book.hash);
+        const current = latest.get(book.hash);
+        // A concurrent import, removal or retirement owns this hash now.
+        if (!!before !== !!current || before?.deletedAt !== current?.deletedAt) continue;
+        if (before && current) {
+          // Keep local fields edited during cover I/O, including cleared fields.
+          const keys = new Set([...Object.keys(before), ...Object.keys(current)] as (keyof Book)[]);
+          for (const key of keys) {
+            if (current[key] !== before[key]) Object.assign(book, { [key]: current[key] });
+          }
+        }
+        latest.set(book.hash, book);
+        changes.push(book);
+      }
+      if (!changes.length) return;
+      setLibrary([...latest.values()]);
+      await appService?.saveLibraryBooks(changes, {
+        assertCurrent: () => {
+          if (!isServerGenerationCurrent(generation))
+            throw new DOMException('Server changed', 'AbortError');
+        },
+      });
+    };
 
-    const bookHashesInLibrary = new Set(updatedLibrary.map((book) => book.hash));
     // `uploadedAt` gates adoption so a peer never shelves a book whose file it
     // cannot fetch. A feed book has no file to fetch — it is rebuilt from
     // `metadata.feedUrl` — so it would never pass that gate and the
@@ -342,7 +370,7 @@ export const useBooksSync = () => {
     // Audiobookshelf server named in its `abs://` filePath.
     const newBooks = cloudBooks.filter(
       (newBook) =>
-        !bookHashesInLibrary.has(newBook.hash) &&
+        !originals.has(newBook.hash) &&
         (newBook.uploadedAt || isFeedBook(newBook) || isAudiobook(newBook)) &&
         !newBook.deletedAt,
     );
@@ -377,6 +405,8 @@ export const useBooksSync = () => {
       setIsSyncing(true);
     }
     try {
+      await publish(await Promise.all(oldBooks.map(processOldBook)));
+      if (!isServerGenerationCurrent(generation)) return;
       const batchSize = 10;
       for (let i = 0; i < newBooks.length; i += batchSize) {
         const batch = newBooks.slice(i, i + batchSize).map((book) => ({ ...book }));
@@ -386,15 +416,13 @@ export const useBooksSync = () => {
         if (!isServerGenerationCurrent(generation)) return;
         const processed = await Promise.all(batch.map(processNewBook));
         if (!isServerGenerationCurrent(generation)) return;
-        updatedLibrary.push(...processed);
+        await publish(processed);
+        if (!isServerGenerationCurrent(generation)) return;
         const progress = Math.min((i + batchSize) / newBooks.length, 1);
         setSyncProgress(progress);
       }
-      if (!isServerGenerationCurrent(generation)) return;
-      setLibrary(updatedLibrary);
-      appService?.saveLibraryBooks(updatedLibrary);
     } catch (err) {
-      console.error('Error updating new books:', err);
+      if (isServerGenerationCurrent(generation)) console.error('Error updating new books:', err);
     } finally {
       if (newBooks.length > 0 && isServerGenerationCurrent(generation)) {
         setIsSyncing(false);

@@ -28,7 +28,10 @@ export type IngestFileDeps = {
   appBooksPrefix?: string | null;
 } & (
   | { serverGeneration?: undefined }
-  | { serverGeneration: ServerGeneration; commitBooks: (changes: Book[]) => Promise<void> }
+  | {
+      serverGeneration: ServerGeneration;
+      commitBooks: (changes: Book[], original: Map<string, Book>) => Promise<void>;
+    }
 );
 
 export interface IngestFileOptions {
@@ -217,6 +220,7 @@ export async function ingestFile(
     ? { isCurrent: () => isServerGenerationCurrent(generation), retiredBooks: [] }
     : undefined;
   if (staged && !staged.isCurrent()) return null;
+  const original = staged && new Map(opts.books.map((book) => [book.hash, book]));
   const book = await appService.importBook(opts.file, opts.books, {
     ...(staged && { staged }),
     lookupIndex: staged ? undefined : opts.lookupIndex,
@@ -255,8 +259,8 @@ export async function ingestFile(
     }
   }
 
-  if (deps.serverGeneration && staged) {
-    await deps.commitBooks([book, ...staged.retiredBooks]);
+  if (deps.serverGeneration && staged && original) {
+    await deps.commitBooks([book, ...staged.retiredBooks], original);
     if (!staged.isCurrent()) return null;
     await staged.cleanup?.();
     if (!staged.isCurrent()) return null;

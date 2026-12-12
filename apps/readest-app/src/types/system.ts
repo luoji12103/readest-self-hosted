@@ -79,6 +79,10 @@ export interface FileSystem {
 }
 
 export interface SaveLibraryBooksOptions {
+  /** Recheck the source generation and rows immediately before each file write. */
+  assertCurrent?: () => void;
+  /** Rows used to prepare an inbox replacement before asynchronous parsing. */
+  original?: ReadonlyMap<string, Book>;
   /** Propagate Android storage permission denial when cleanup depends on a durable index. */
   requirePersisted?: boolean;
   /**

@@ -1,14 +1,16 @@
-import { cleanup, renderHook } from '@testing-library/react';
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { useInboxDrainer } from '@/hooks/useInboxDrainer';
-import { importBook } from '@/services/bookService';
+import { useBooksSync } from '@/app/library/hooks/useBooksSync';
+import { saveLibraryBooks as persist } from '@/services/libraryService';
+import { importBook, saveBookConfig } from '@/services/bookService';
 import { clearCustomServerConfig, saveCustomServerConfig } from '@/services/customServerConfig';
 import { drainInbox } from '@/services/send/inboxDrainer';
 import { transferManager } from '@/services/transferManager';
 import { useLibraryStore } from '@/store/libraryStore';
 import type { Book } from '@/types/book';
 import type { DBSendInboxItem } from '@/types/sendRecords';
-import type { AppService, FileSystem } from '@/types/system';
+import type { AppService, FileSystem, SaveLibraryBooksOptions } from '@/types/system';
 import { getMetadataHash } from '@/utils/book';
 
 const open = vi.hoisted(() => vi.fn());
@@ -32,7 +34,19 @@ vi.mock('@/context/AuthContext', () => ({ useAuth: () => ({ user: { id: 'u1' } }
 vi.mock('@/context/EnvContext', () => ({
   useEnv: () => ({ appService, envConfig: { getAppService: async () => appService } }),
 }));
-vi.mock('@/store/settingsStore', () => ({ useSettingsStore: () => ({ settings: {} }) }));
+const syncState = vi.hoisted(() => ({
+  syncedBooks: null as Book[] | null,
+  useSyncInited: true,
+  lastSyncedAtBooks: 0,
+  syncBooks: vi.fn(async () => 0),
+}));
+vi.mock('@/hooks/useSync', () => ({ useSync: () => syncState }));
+vi.mock('@/hooks/useTranslation', () => ({ useTranslation: () => (text: string) => text }));
+vi.mock('@/services/sync/file/runLibrarySync', () => ({ runFileLibrarySyncPass: vi.fn() }));
+vi.mock('@/store/settingsStore', () => {
+  const getState = () => ({ settings: {} });
+  return { useSettingsStore: Object.assign(getState, { getState }) };
+});
 vi.mock('@/services/send/devicePrefs', () => ({ isInboxDrainEnabled: () => true }));
 vi.mock('@/services/send/conversion/conversionWorker', () => ({}));
 vi.mock('@/utils/fetch', () => ({ fetchWithAuth: vi.fn() }));
@@ -63,6 +77,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  syncState.syncedBooks = null;
   clearCustomServerConfig();
   useLibraryStore.getState().setLibrary([]);
   vi.unstubAllEnvs();
@@ -89,6 +104,7 @@ function startImport(pauseAt?: string) {
     };
   });
   const files = new Map<string, unknown>([
+    ['library.json', JSON.stringify([oldBook])],
     ['old-hash/Same Book.epub', 'previous'],
     ['old-hash/config.json', oldConfig],
   ]);
@@ -100,17 +116,22 @@ function startImport(pauseAt?: string) {
       return files.has(path) || path === 'old-hash';
     },
     readFile: async (path: string) => {
-      await pause('read config');
-      return files.get(path);
+      const data = files.get(path);
+      await pause(path === 'library.json' ? 'read index' : 'read config');
+      return data;
     },
-    writeFile: async (path: string, _base: string, value: unknown) => files.set(path, value),
+    writeFile: async (path: string, _base: string, value: unknown) => {
+      await pause(`write ${path}`);
+      files.set(path, value);
+    },
     removeDir: async (path: string) => {
       events.push(`remove ${path}`);
       for (const key of files.keys()) if (key.startsWith(`${path}/`)) files.delete(key);
     },
   } as unknown as FileSystem;
-  const saveLibraryBooks = vi.fn(async (_books: Book[]) => {
+  const saveLibraryBooks = vi.fn(async (books: Book[], options?: SaveLibraryBooksOptions) => {
     if (pauseAt === 'save error') throw new Error('disk full');
+    await persist(fs, books, options);
     await pause('save');
     events.push('saved');
   });
@@ -131,9 +152,11 @@ function startImport(pauseAt?: string) {
   const hook = renderHook(() => useInboxDrainer());
   const { importItem } = vi.mocked(drainInbox).mock.calls[0]![0];
   hook.unmount();
-  const pending = importItem(new File(['new bytes'], 'book.epub'), {
-    subject_tag: 'from-a',
-  } as DBSendInboxItem);
+  const pending = pause('before import').then(() =>
+    importItem(new File(['new bytes'], 'book.epub'), {
+      subject_tag: 'from-a',
+    } as DBSendInboxItem),
+  );
   const switchServer = async () => {
     await started.promise;
     saveCustomServerConfig({
@@ -144,7 +167,7 @@ function startImport(pauseAt?: string) {
     resume.resolve();
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
   };
-  return { pending, switchServer, files, events, saveLibraryBooks };
+  return { pending, switchServer, files, events, saveLibraryBooks, started, resume, fs };
 }
 
 it('does not publish an inbox import if the server switches during the initial library load', async () => {
@@ -153,7 +176,7 @@ it('does not publish an inbox import if the server switches during the initial l
   const { switchServer, files, saveLibraryBooks } = startImport('load library');
   await switchServer();
   expect(useLibraryStore.getState().getBookByHash('new-hash')).toBeUndefined();
-  expect(files.size).toBe(2);
+  expect(files.size).toBe(3);
   expect(saveLibraryBooks).not.toHaveBeenCalled();
 });
 
@@ -167,7 +190,7 @@ it.each([
   expect(events).toEqual([]);
   expect(files.get('old-hash/Same Book.epub')).toBe('previous');
   expect(files.get('old-hash/config.json')).toBe(oldConfig);
-  if (phase === 'open') expect(files.size).toBe(2);
+  if (phase === 'open') expect(files.size).toBe(3);
   if (phase === 'read config') expect(files.has('new-hash/config.json')).toBe(false);
   const state = useLibraryStore.getState();
   expect(state.library).toEqual([oldBook]);
@@ -186,7 +209,14 @@ it('saves the replacement, tag and tombstone before removing the old directory',
   expect(state.getBookByHash('old-hash')?.deletedAt).toBeTruthy();
   expect(state.visibleLibrary).toEqual([state.getBookByHash('new-hash')]);
   expect(state.visibleLibrary[0]?.tags).toEqual(['from-a']);
-  expect(saveLibraryBooks).toHaveBeenCalledWith(state.library, { requirePersisted: true });
+  expect(saveLibraryBooks).toHaveBeenCalledWith(
+    [state.getBookByHash('new-hash'), state.getBookByHash('old-hash')],
+    {
+      requirePersisted: true,
+      assertCurrent: expect.any(Function),
+      original: new Map([['old-hash', oldBook]]),
+    },
+  );
   expect(JSON.parse(String(files.get('new-hash/config.json')))).toMatchObject(
     JSON.parse(oldConfig),
   );
@@ -206,4 +236,130 @@ it('keeps the old directory if the new index could not be saved', async () => {
   await expect(pending).rejects.toThrow('disk full');
   expect(events).toEqual([]);
   expect(files.get('old-hash/config.json')).toBe(oldConfig);
+});
+
+const visibleHashes = () =>
+  useLibraryStore
+    .getState()
+    .visibleLibrary.map((book) => book.hash)
+    .sort();
+const diskHashes = (files: Map<string, unknown>) =>
+  (JSON.parse(String(files.get('library.json'))) as Book[])
+    .filter((book) => !book.deletedAt)
+    .map((book) => book.hash)
+    .sort();
+
+it('does not publish a replacement if the main index write fails', async () => {
+  const { files, pending, fs } = startImport();
+  const write = fs.writeFile;
+  fs.writeFile = async (path, base, data) => {
+    if (path === 'library.json') throw new Error('disk full');
+    await write(path, base, data);
+  };
+  await expect(pending).rejects.toThrow('disk full');
+  expect(diskHashes(files)).toEqual(['old-hash']);
+  expect(visibleHashes()).toEqual(diskHashes(files));
+  expect(useLibraryStore.getState().hashIndex.has('new-hash')).toBe(false);
+  expect(transferManager.queueUpload).not.toHaveBeenCalled();
+});
+
+it('retains a newer note saved by the reader after the config was copied', async () => {
+  const { files, pending, started, resume, fs } = startImport('write library.json');
+  await started.promise;
+  const latest = {
+    ...JSON.parse(oldConfig),
+    booknotes: [
+      { id: '1', cfi: 'abc' },
+      { id: '2', cfi: 'new' },
+    ],
+  };
+  await saveBookConfig(fs, oldBook, latest);
+  const saved = files.get('old-hash/config.json');
+  expect(JSON.parse(String(saved)).booknotes).toHaveLength(2);
+  resume.resolve();
+  await pending;
+  expect(files.get('old-hash/config.json')).toBe(saved);
+  expect(files.has('old-hash/Same Book.epub')).toBe(true);
+  expect(diskHashes(files)).toEqual(['new-hash']);
+});
+
+it.each([
+  'read index',
+  'write library.json.bak',
+])('does not overwrite the new server when interrupted during %s', async (phase) => {
+  const { files, pending, started, resume, events, saveLibraryBooks } = startImport(phase);
+  await started.promise;
+  const url = 'https://b.example.test';
+  saveCustomServerConfig({ serverBaseUrl: url, apiBaseUrl: url, fetchedAt: 1 });
+  const added = {
+    ...oldBook,
+    hash: 'local-added-on-b',
+    metaHash: 'different',
+    title: 'Another book',
+  };
+  const second = useLibraryStore
+    .getState()
+    .updateBooks({ getAppService: async () => appService as AppService }, [added]);
+  await waitFor(() => expect(saveLibraryBooks).toHaveBeenCalledTimes(2));
+  resume.resolve();
+  await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+  await second;
+  expect(events).toEqual(['saved']);
+  expect(diskHashes(files)).toEqual(['local-added-on-b', 'old-hash']);
+  expect(visibleHashes()).toEqual(diskHashes(files));
+  expect(files.get('old-hash/config.json')).toBe(oldConfig);
+});
+
+it('keeps the inbox replacement committed while unrelated cloud covers are downloading', async () => {
+  const { files, pending, started, resume } = startImport('before import');
+  await started.promise;
+  const blocked = Promise.withResolvers<void>();
+  appService.downloadBookCovers = vi.fn(() => blocked.promise);
+  appService.generateCoverImageUrl = async () => '';
+  syncState.syncedBooks = [
+    { ...oldBook, hash: 'cloud', metaHash: 'unrelated', uploadedAt: 2, title: 'Unrelated' },
+  ];
+  renderHook(() => useBooksSync());
+  await waitFor(() => expect(appService.downloadBookCovers).toHaveBeenCalledOnce());
+  await act(async () => {
+    resume.resolve();
+    await pending;
+  });
+  expect(files.has('old-hash/Same Book.epub')).toBe(false);
+  expect(diskHashes(files)).toEqual(['new-hash']);
+  await act(async () => {
+    blocked.resolve();
+    await blocked.promise;
+  });
+  await waitFor(() => expect(useLibraryStore.getState().isSyncing).toBe(false));
+  expect(diskHashes(files)).toEqual(['cloud', 'new-hash']);
+  expect(visibleHashes()).toEqual(diskHashes(files));
+  expect(useLibraryStore.getState().getBookByHash('old-hash')?.deletedAt).toBeTruthy();
+});
+
+it('does not retire a newer source row saved by another window', async () => {
+  const { files, pending, started, resume } = startImport('destroy');
+  await started.promise;
+  const newer = { ...oldBook, title: 'Changed in reader', updatedAt: 100 };
+  files.set('library.json', JSON.stringify([newer]));
+  resume.resolve();
+  await expect(pending).rejects.toThrow('Library changed');
+  expect(JSON.parse(String(files.get('library.json')))).toEqual([newer]);
+  expect(files.get('old-hash/config.json')).toBe(oldConfig);
+  expect(transferManager.queueUpload).not.toHaveBeenCalled();
+});
+
+it('serializes successful saves without replaying unrelated rows from the old shelf', async () => {
+  const { files, pending, started, resume, saveLibraryBooks } = startImport('write library.json');
+  await started.promise;
+  const added = { ...oldBook, hash: 'another', metaHash: 'different' };
+  const second = useLibraryStore
+    .getState()
+    .updateBooks({ getAppService: async () => appService as AppService }, [added]);
+  await waitFor(() => expect(saveLibraryBooks).toHaveBeenCalledTimes(2));
+  resume.resolve();
+  await Promise.all([pending, second]);
+  expect(diskHashes(files)).toEqual(['another', 'new-hash']);
+  expect(visibleHashes()).toEqual(diskHashes(files));
+  expect(files.has('old-hash/Same Book.epub')).toBe(false);
 });

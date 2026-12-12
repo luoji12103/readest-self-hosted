@@ -1,6 +1,7 @@
 import { FileSystem, SaveLibraryBooksOptions } from '@/types/system';
 import { Book } from '@/types/book';
-import { getLibraryFilename } from '@/utils/book';
+import { getBookChangedAt, getLibraryFilename } from '@/utils/book';
+import { withLibraryLock } from './libraryLock';
 import { safeLoadJSON, safeSaveJSON } from './persistence';
 
 const COVER_CONCURRENCY = 20;
@@ -25,7 +26,9 @@ export async function loadLibraryBooks(
     await fs.createDir('', 'Books', true);
   }
 
-  const books = await safeLoadJSON<Book[]>(fs, libraryFilename, 'Books', []);
+  const books = await withLibraryLock(libraryFilename, () =>
+    safeLoadJSON<Book[]>(fs, libraryFilename, 'Books', []),
+  );
 
   await processInBatches(books, COVER_CONCURRENCY, async (book) => {
     book.coverImageUrl = await generateCoverImageUrl(book);
@@ -43,20 +46,41 @@ export async function saveLibraryBooks(
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   const incoming = books.map(({ coverImageUrl, ...rest }) => rest);
 
-  if (options?.replace) {
-    await safeSaveJSON(fs, getLibraryFilename(), 'Books', incoming);
-    return;
-  }
+  const filename = getLibraryFilename();
+  await withLibraryLock(filename, async () => {
+    const check = options?.assertCurrent;
+    check?.();
+    if (options?.replace) {
+      await safeSaveJSON(fs, filename, 'Books', incoming, check);
+      return;
+    }
 
-  // Merge-floor: treat the on-disk library as a floor. A routine save may add
-  // new books or modify existing rows (including setting `deletedAt`
-  // tombstones), but it must never silently drop a book that exists on disk.
-  // This stops a stale or partially-loaded in-memory library (e.g. the
-  // cold-start "Open with" race) from wiping library.json. Deliberate removals
-  // must go through `{ replace: true }`.
-  const existing = await safeLoadJSON<Book[]>(fs, getLibraryFilename(), 'Books', []);
-  const merged = new Map<string, Book>();
-  for (const book of existing) merged.set(book.hash, book);
-  for (const book of incoming) merged.set(book.hash, book); // incoming wins per hash
-  await safeSaveJSON(fs, getLibraryFilename(), 'Books', Array.from(merged.values()));
+    // Merge-floor: treat the on-disk library as a floor. A routine save may add
+    // new books or modify existing rows (including setting `deletedAt`
+    // tombstones), but it must never silently drop a book that exists on disk.
+    // This stops a stale or partially-loaded in-memory library (e.g. the
+    // cold-start "Open with" race) from wiping library.json. Deliberate removals
+    // must go through `{ replace: true }`.
+    const existing = await safeLoadJSON<Book[]>(fs, filename, 'Books', [], check);
+    const merged = new Map<string, Book>();
+    for (const book of existing) merged.set(book.hash, book);
+    for (const book of incoming) {
+      const stored = merged.get(book.hash);
+      if (stored && options?.original) {
+        const before = options.original.get(book.hash);
+        if (
+          !before ||
+          getBookChangedAt(stored) > getBookChangedAt(before) ||
+          (stored.deletedAt ?? null) !== (before.deletedAt ?? null)
+        ) {
+          throw new Error('Library changed during inbox import');
+        }
+      }
+      // An unrelated save from a still-open reader can contain the pre-import
+      // shelf. Only a newer edit/reimport may revive a retired hash.
+      if (stored?.deletedAt && !book.deletedAt && stored.deletedAt > book.updatedAt) continue;
+      merged.set(book.hash, book);
+    }
+    await safeSaveJSON(fs, filename, 'Books', Array.from(merged.values()), check);
+  });
 }

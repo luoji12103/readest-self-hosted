@@ -168,10 +168,22 @@ export function useInboxDrainer(): void {
             settings,
             isLoggedIn: true,
             serverGeneration: generation,
-            commitBooks: (changes) =>
-              useLibraryStore
-                .getState()
-                .updateBooks(envConfig, changes, { requirePersisted: true }),
+            commitBooks: (changes, original) => {
+              const check = () => {
+                assertCurrent();
+                const state = useLibraryStore.getState();
+                for (const { hash } of changes) {
+                  if (state.getBookByHash(hash) !== original.get(hash)) {
+                    throw new Error('Library changed during inbox import');
+                  }
+                }
+              };
+              return useLibraryStore.getState().updateBooks(envConfig, changes, {
+                requirePersisted: true,
+                assertCurrent: check,
+                original,
+              });
+            },
           },
         );
         assertCurrent();

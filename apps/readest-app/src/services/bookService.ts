@@ -1,3 +1,4 @@
+import { withLibraryLock } from './libraryLock';
 import { SystemSettings } from '@/types/settings';
 import { FileSystem, AppPlatform, BaseDir, OsPlatform } from '@/types/system';
 import {
@@ -432,6 +433,7 @@ export async function mergeBooks(
   book: Book,
   lookupIndex?: BookLookupIndex,
   stableHash?: string,
+  sourceConfigs?: Map<string, string>,
 ): Promise<BookMergeResult | undefined> {
   if (!book.metaHash) return undefined;
 
@@ -458,6 +460,7 @@ export async function mergeBooks(
       try {
         const str = (await fs.readFile(configPath, 'Books', 'text')) as string;
         configs.push({ book: candidate, config: JSON.parse(str) });
+        sourceConfigs?.set(configPath, str);
       } catch {
         /* ignore corrupt configs */
       }
@@ -778,6 +781,7 @@ export async function importBook(
     }
 
     // Aggregate all books with same metaHash and format, deduplicating into one entry
+    const sourceConfigs = staged ? new Map<string, string>() : undefined;
     let bestConfigData: string | undefined;
     let mergeResult: BookMergeResult | undefined;
     if (!transient && metaHash) {
@@ -816,6 +820,7 @@ export async function importBook(
           matchedBook ?? existingBook,
           lookupIndex,
           stableHash,
+          sourceConfigs,
         );
         if (staged && !staged.isCurrent()) return null;
         bestConfigData = mergeResult?.configData;
@@ -1065,6 +1070,7 @@ export async function importBook(
         if (await fs.exists(oldConfigPath, 'Books')) {
           const configData = (await fs.readFile(oldConfigPath, 'Books', 'text')) as string;
           if (staged && !staged.isCurrent()) return null;
+          sourceConfigs?.set(oldConfigPath, configData);
           const config = await prepareConfig(configData, oldBookDir);
           if (staged && !staged.isCurrent()) return null;
           await fs.writeFile(getConfigFilename(book), 'Books', serializeRawConfig(config));
@@ -1117,10 +1123,22 @@ export async function importBook(
     const cleanup = async () => {
       for (const directory of cleanupDirectories) {
         try {
-          if (await fs.exists(directory, 'Books')) {
-            if (staged && !staged.isCurrent()) return;
+          if (!(await fs.exists(directory, 'Books'))) continue;
+          if (!staged) {
             await fs.removeDir(directory, 'Books', true);
+            continue;
           }
+          // A reader in another window can save after migration. Keep the
+          // whole source (including paired audio) if its config has changed.
+          const path = `${directory}/config.json`;
+          await withLibraryLock(path, async () => {
+            if (!staged.isCurrent()) return;
+            const current = (await fs.exists(path, 'Books'))
+              ? await fs.readFile(path, 'Books', 'text')
+              : undefined;
+            if (current !== sourceConfigs?.get(path) || !staged.isCurrent()) return;
+            await fs.removeDir(directory, 'Books', true);
+          });
         } catch (error) {
           console.warn('Failed to clean up merged book directory:', directory, error);
         }
@@ -1310,7 +1328,8 @@ export async function saveBookConfig(
   } else {
     serializedConfig = serializeRawConfig(config);
   }
-  await fs.writeFile(getConfigFilename(book), 'Books', serializedConfig);
+  const path = getConfigFilename(book);
+  await withLibraryLock(path, () => fs.writeFile(path, 'Books', serializedConfig));
 }
 
 export async function loadBookNav(fs: FileSystem, book: Book): Promise<BookNav | null> {

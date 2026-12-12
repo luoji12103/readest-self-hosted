@@ -30,6 +30,7 @@ export async function safeLoadJSON<T>(
   filename: string,
   base: BaseDir,
   defaultValue: T,
+  assertCurrent?: () => void,
 ): Promise<T> {
   const backupFilename = `${filename}.bak`;
 
@@ -40,6 +41,7 @@ export async function safeLoadJSON<T>(
 
   const backupResult = await loadJSONFile(fs, backupFilename, base);
   if (backupResult.success) {
+    assertCurrent?.();
     try {
       const backupData = JSON.stringify(backupResult.data, null, 2);
       await fs.writeFile(filename, base, backupData);
@@ -62,15 +64,18 @@ export async function safeSaveJSON(
   filename: string,
   base: BaseDir,
   data: unknown,
+  assertCurrent?: () => void,
 ): Promise<void> {
   const backupFilename = `${filename}.bak`;
   const jsonData = JSON.stringify(data);
 
-  try {
-    await fs.writeFile(backupFilename, base, jsonData);
-    await fs.writeFile(filename, base, jsonData);
-  } catch (error) {
-    console.error(`Failed to save ${filename}:`, error);
-    throw new Error(`Failed to save ${filename}: ${error}`);
+  for (const path of [backupFilename, filename]) {
+    assertCurrent?.();
+    try {
+      await fs.writeFile(path, base, jsonData);
+    } catch (error) {
+      console.error(`Failed to save ${filename}:`, error);
+      throw new Error(`Failed to save ${filename}: ${error}`);
+    }
   }
 }
