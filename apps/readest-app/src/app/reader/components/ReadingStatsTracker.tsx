@@ -148,9 +148,15 @@ export default function ReadingStatsTracker({ bookKey }: { bookKey: string }) {
 
   // Persist flushed events into the statistics DB.
   const persist = async (events: FlushedEvent[]): Promise<void> => {
-    const db = dbRef.current;
-    if (!db || !bookMd5 || events.length === 0) return;
+    if (!bookMd5 || events.length === 0) return;
     try {
+      let db = dbRef.current;
+      if (!db) {
+        if (!appService) return;
+        // open shares an in-flight attempt and clears it on failure.
+        db = await StatisticsDb.open(appService);
+        dbRef.current = db;
+      }
       const idBook = await db.upsertBook({ bookMd5, title, authors });
       for (const e of events) await db.insertPageEvent(idBook, e);
       await db.recomputeBookTotals(idBook);

@@ -38,9 +38,11 @@ export async function migrate(
 
   // Fast path: PRAGMA user_version is stored in the file header.
   // Reading it requires no table scan — essentially free.
-  const rows = await db.select<{ user_version: number }>('PRAGMA user_version');
-  const currentVersion = rows[0]?.user_version ?? 0;
-  if (currentVersion >= targetVersion) return;
+  const readVersion = async () => {
+    const rows = await db.select<{ user_version: number }>('PRAGMA user_version');
+    return rows[0]?.user_version ?? 0;
+  };
+  if ((await readVersion()) >= targetVersion) return;
 
   const table = options.table ?? '__migrations';
 
@@ -54,8 +56,11 @@ export async function migrate(
   );
 
   // Get already-applied migration names
-  const applied = await db.select<{ name: string }>(`SELECT name FROM ${table}`);
-  const appliedSet = new Set(applied.map((r) => r.name));
+  const readApplied = async () => {
+    const rows = await db.select<{ name: string }>(`SELECT name FROM ${table}`);
+    return new Set(rows.map((r) => r.name));
+  };
+  let appliedSet = await readApplied();
 
   // Apply pending migrations in order
   for (let i = 0; i < migrations.length; i++) {
@@ -72,6 +77,13 @@ export async function migrate(
     statements.push(`INSERT INTO ${table} (name) VALUES ('${safeName}')`);
     statements.push(`PRAGMA user_version = ${i + 1}`);
 
-    await db.batch(statements);
+    try {
+      await db.batch(statements);
+    } catch (error) {
+      // Another window can commit after our initial read. Only continue if
+      // both markers from that atomic batch are now visible.
+      appliedSet = await readApplied();
+      if (!appliedSet.has(migration.name) || (await readVersion()) < i + 1) throw error;
+    }
   }
 }

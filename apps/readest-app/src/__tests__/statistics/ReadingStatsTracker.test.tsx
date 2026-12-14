@@ -121,6 +121,24 @@ describe('ReadingStatsTracker while TTS plays', () => {
     expect(mocks.db.insertPageEvent).toHaveBeenCalled();
   });
 
+  it('retries a failed open when closing the book and saves the pending page once', async () => {
+    const error = new Error('database unavailable');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    mocks.open.mockRejectedValueOnce(error);
+    const { unmount } = mount();
+    await settle(30_000);
+    expect(warn).toHaveBeenCalledWith('[stats] background operation failed:', error);
+    expect(mocks.open).toHaveBeenCalledTimes(1);
+
+    unmount();
+    await settle();
+    expect(mocks.open).toHaveBeenCalledTimes(2);
+    expect(mocks.db.insertPageEvent).toHaveBeenCalledExactlyOnceWith(
+      1,
+      expect.objectContaining({ page: 1, duration: 30 }),
+    );
+  });
+
   it('stops recording page dwell while TTS is playing', async () => {
     const { rerender } = mount();
     await settle();
