@@ -10,6 +10,8 @@ import {
   setCustomServerConfigStorageAdapter,
 } from '@/services/customServerConfig';
 
+vi.mock('@/utils/access', () => ({ getUserID: async () => 'reader' }));
+
 async function db() {
   const d = await NodeDatabaseService.open(':memory:');
   await migrate(d, getMigrations('statistics'));

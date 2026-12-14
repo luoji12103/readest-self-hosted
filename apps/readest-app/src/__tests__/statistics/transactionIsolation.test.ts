@@ -6,6 +6,7 @@ import { getMigrations } from '@/services/database/migrations';
 import { NodeDatabaseService } from '@/services/database/nodeDatabaseService';
 import { StatisticsDb } from '@/services/statistics/statisticsDb';
 import { pullStats, pushStats } from '@/services/statistics/statsSync';
+import * as access from '@/utils/access';
 import { getSupabaseClient } from '@/utils/supabase';
 
 let connection: NodeDatabaseService;
@@ -235,7 +236,11 @@ it.each([
   }
 });
 
-it('does not reserve B’s new page for a stale push waiting on the connection', async () => {
+it.each([
+  'server',
+  'account',
+])('does not reserve a new page for a stale push waiting while the %s changes', async (change) => {
+  const account = vi.spyOn(access, 'getUserID').mockResolvedValue('reader');
   vi.stubGlobal('navigator', Object.create(navigator, { locks: { value: undefined } }));
   const reader = await otherWindow();
   const id = await reader.upsertBook({ bookMd5: 'local', title: 'Local', authors: '' });
@@ -251,7 +256,8 @@ it('does not reserve B’s new page for a stale push waiting on the connection',
       await batch(statements);
     } finally {
       await connection.execute('ROLLBACK');
-      switchTo('b');
+      if (change === 'server') switchTo('b');
+      else account.mockResolvedValue('other-reader');
       await reader.insertPageEvent(id, { page: 7, startTime: 333, duration: 9, totalPages: 25 });
     }
   });
@@ -263,6 +269,7 @@ it('does not reserve B’s new page for a stale push waiting on the connection',
     expect.objectContaining({
       statPages: [expect.objectContaining({ page: 7 })],
     }),
+    change === 'server' ? 'reader' : 'other-reader',
   );
 });
 

@@ -1,3 +1,4 @@
+import { v4 as uuidv4 } from 'uuid';
 import { isTauriAppPlatform } from '@/services/environment';
 import type { AppService } from '@/types/system';
 import type { DatabaseService, DatabaseRow } from '@/types/database';
@@ -24,6 +25,8 @@ type CursorKey =
   | `grimmory-push:${string}`;
 
 type PushData = { events: PageStatEvent[]; books: StatBook[] };
+type PushOwner = { server: string; userId: string };
+type PushGuard = () => Promise<boolean>;
 
 // Readest caps one page visit at this, so a longer event spans several pages
 // (a CrossPoint session recorded in whole percents) and says nothing about pace.
@@ -55,7 +58,7 @@ function bindLifecycle(): void {
 }
 
 type Statements = Pick<DatabaseService, 'select'> & {
-  execute(sql: string, params: (number | string)[], isCurrent?: () => boolean): Promise<unknown>;
+  execute(sql: string, params: (number | string)[], isCurrent?: PushGuard): Promise<unknown>;
 };
 
 const isNestedBegin = (error: unknown) =>
@@ -102,7 +105,7 @@ function localStatements(db: DatabaseService): Statements {
         return typeof value === 'number' ? String(value) : `'${value.replaceAll("'", "''")}'`;
       });
       return waitForConnection(async () => {
-        if (!isCurrent || isCurrent()) await db.batch([statement]);
+        if (!isCurrent || (await isCurrent())) await db.batch([statement]);
       });
     },
   };
@@ -377,43 +380,57 @@ export class StatisticsDb {
   }
 
   /** Reserve the whole backlog before the first POST, including later chunks.
-   * A retry must see the original metadata even if another server edits the book.
+   * Only this attempt may send the metadata it captured. On retry neither that
+   * snapshot nor the shared book table is authoritative for this account.
    * Sample the cursor in the INSERT so a concurrent acknowledgment cannot reopen a row.
    */
-  async prepareReadestPush(server: string, isCurrent: () => boolean) {
+  async prepareReadestPush(owner: PushOwner, isCurrent: PushGuard) {
+    const attempt = uuidv4();
     await this.withAccess(async (db) => {
-      if (!isCurrent()) return;
+      if (!(await isCurrent())) return;
       await db.execute(
         `INSERT INTO readest_stat_pending
-           (server, book_hash, title, authors, page, start_time, duration, total_pages)
-         SELECT ?, b.md5, b.title, b.authors, p.page, p.start_time, p.duration, p.total_pages
+           (server, user_id, attempt, book_hash, title, authors, page, start_time, duration, total_pages)
+         SELECT ?, ?, ?, b.md5, b.title, b.authors, p.page, p.start_time, p.duration, p.total_pages
          FROM page_stat_data p JOIN book b ON b.id = p.id_book
          WHERE p.start_time > COALESCE((${PUSH_CURSOR}), 0)
          ON CONFLICT(book_hash, page, start_time) DO NOTHING`,
-        [server],
+        [owner.server, owner.userId, attempt],
         isCurrent,
       );
     });
-    return isCurrent() ? this.getEventsForPush({ server }) : null;
+    return (await isCurrent()) ? this.getEventsForPush({ ...owner, attempt }) : null;
   }
 
-  async acknowledgeReadestPush(server: string, ids: number[], through: number): Promise<void> {
-    // Advance first: an interrupted cleanup may retry, but can never reassign a row.
-    await this.setCursor('push', through);
-    await this.withAccess((db) =>
-      db.execute(
-        `DELETE FROM readest_stat_pending WHERE server = ? AND id IN (SELECT value FROM json_each(?))`,
-        [server, JSON.stringify(ids)],
-      ),
-    );
+  async acknowledgeReadestPush(
+    owner: PushOwner,
+    ids: number[],
+    through: number,
+    isCurrent: PushGuard,
+  ) {
+    const match = `server = ? AND user_id = ? AND id IN (SELECT value FROM json_each(?))`;
+    const params = [owner.server, owner.userId, JSON.stringify(ids)];
+    await this.withAccess(async (db) => {
+      if (!(await isCurrent())) return;
+      // Advance first: interrupted cleanup can retry but cannot reassign a row.
+      await db.execute(
+        `INSERT INTO readest_stat_sync_state (key, value)
+         SELECT 'push', ? WHERE EXISTS (SELECT 1 FROM readest_stat_pending WHERE ${match})
+         ON CONFLICT(key) DO UPDATE SET value = max(value, excluded.value)`,
+        [through, ...params],
+        isCurrent,
+      );
+      if (!(await isCurrent())) return;
+      await db.execute(`DELETE FROM readest_stat_pending WHERE ${match}`, params, isCurrent);
+    });
   }
 
   /** Backup and third-party integrations read the full local stream by time.
    * Readest retries its own pending rows even below another server's cursor. */
   getEventsForPush(sinceStartTime: number): Promise<PushData>;
-  getEventsForPush(source: { server: string }): Promise<PushData & { ids: number[] }>;
+  getEventsForPush(source: PushOwner & { attempt: string }): Promise<PushData & { ids: number[] }>;
   async getEventsForPush(
-    source: number | { server: string },
+    source: number | (PushOwner & { attempt: string }),
   ): Promise<PushData & { ids?: number[] }> {
     const rows =
       typeof source === 'number'
@@ -426,10 +443,10 @@ export class StatisticsDb {
             [source],
           )
         : await this.read<DatabaseRow>(
-            `SELECT id, book_hash AS bookMd5, title, authors, page, start_time AS startTime,
+            `SELECT id, attempt, book_hash AS bookMd5, title, authors, page, start_time AS startTime,
               duration, total_pages AS totalPages
-       FROM readest_stat_pending WHERE server = ? ORDER BY start_time ASC`,
-            [source.server],
+       FROM readest_stat_pending WHERE server = ? AND user_id = ? ORDER BY start_time ASC`,
+            [source.server, source.userId],
           );
     const events: PageStatEvent[] = rows.map((r) => ({
       bookMd5: String(r['bookMd5']),
@@ -439,8 +456,10 @@ export class StatisticsDb {
       totalPages: Number(r['totalPages']),
     }));
     const bookMap = new Map<string, StatBook>();
+    const retries = new Set<string>();
     for (const r of rows) {
       const md5 = String(r['bookMd5']);
+      if (typeof source !== 'number' && r['attempt'] !== source.attempt) retries.add(md5);
       if (!bookMap.has(md5)) {
         bookMap.set(md5, {
           bookMd5: md5,
@@ -449,6 +468,8 @@ export class StatisticsDb {
         });
       }
     }
+    // A new page for a retried hash may still carry another server's title.
+    for (const md5 of retries) bookMap.delete(md5);
     const result = { events, books: [...bookMap.values()] };
     return typeof source === 'number'
       ? result

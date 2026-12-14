@@ -10,7 +10,12 @@ export const fetchWithTimeout = (url: string, options: RequestInit = {}, timeout
   return fetchForServer(controller.signal, url, options).finally(() => clearTimeout(id));
 };
 
-export const fetchWithSession = async (url: string, options: RequestInit, timeout?: number) => {
+export const fetchWithSession = async (
+  url: string,
+  options: RequestInit,
+  timeout?: number,
+  expectedUserId?: string,
+) => {
   const generation = getServerGeneration();
   // Timers and long-poll loops can retain a URL computed before a switch.
   if (process.env['NEXT_PUBLIC_APP_PLATFORM'] === 'tauri') {
@@ -23,7 +28,7 @@ export const fetchWithSession = async (url: string, options: RequestInit, timeou
       throw new Error('Request belongs to a different server');
     }
   }
-  const token = await getAccessToken();
+  const token = await getAccessToken(expectedUserId);
   if (!isServerGenerationCurrent(generation))
     throw new DOMException('Server changed', 'AbortError');
   if (!token) {

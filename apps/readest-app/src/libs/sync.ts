@@ -86,7 +86,7 @@ export class SyncClient {
    * Push local changes to the server.
    * Uses last-writer-wins logic as implemented on the server side.
    */
-  async pushChanges(payload: SyncData): Promise<SyncResult> {
+  async pushChanges(payload: SyncData, expectedUserId?: string): Promise<SyncResult> {
     const { signal } = getServerGeneration();
 
     const res = await fetchWithSession(
@@ -99,6 +99,7 @@ export class SyncClient {
         body: JSON.stringify(payload),
       },
       15000,
+      expectedUserId,
     );
 
     if (!res.ok) {

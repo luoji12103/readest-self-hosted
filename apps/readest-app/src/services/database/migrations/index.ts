@@ -207,6 +207,15 @@ const migrations: Record<SchemaType, MigrationEntry[]> = {
         );
       `,
     },
+    {
+      // Older pending rows have no provable owner. Keep them reserved, never
+      // assign them to whichever account happens to open the database next.
+      name: '2026121401_statistics_pending_owner',
+      sql: `
+        ALTER TABLE readest_stat_pending ADD COLUMN user_id TEXT;
+        ALTER TABLE readest_stat_pending ADD COLUMN attempt TEXT;
+      `,
+    },
   ],
   // Per-book search index/cache: one search.db in each book's directory
   // (beside cover.png), holding extracted section text so library full-text

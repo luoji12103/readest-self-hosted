@@ -2,6 +2,7 @@ import type { StatisticsDb } from './statisticsDb';
 import type { SyncClient, StatPageRecord, StatBookRecord } from '@/libs/sync';
 import type { PageStatEvent, StatBook } from '@/types/statistics';
 import { getAPIBaseUrl } from '@/services/environment';
+import { getUserID } from '@/utils/access';
 import {
   getRuntimeConfig,
   getServerGeneration,
@@ -38,18 +39,23 @@ const PULL_PAGE = 1000;
 export async function pushStats(stats: StatisticsDb, client: PushClient): Promise<void> {
   const generation = getServerGeneration();
   if (!isServerGenerationCurrent(generation)) return;
-  // A new activation gets a fresh authStorageId, even when returning to the
-  // same server. Identify retries by destination, never by session credentials.
+  const userId = await getUserID();
+  if (!userId || !isServerGenerationCurrent(generation)) return;
+  // A new activation gets a fresh authStorageId. Only the destination and
+  // account survive a round trip; the generation still guards in-flight work.
   const server = JSON.stringify([getAPIBaseUrl(), getRuntimeConfig()?.supabaseUrl]);
-  const pending = await stats.prepareReadestPush(server, () =>
-    isServerGenerationCurrent(generation),
-  );
+  const owner = { server, userId };
+  const isCurrent = async () =>
+    isServerGenerationCurrent(generation) &&
+    (await getUserID()) === userId &&
+    isServerGenerationCurrent(generation);
+  const pending = await stats.prepareReadestPush(owner, isCurrent);
   if (!pending || pending.events.length === 0) return;
   const { events, books, ids } = pending;
   const bookByHash = new Map(books.map((b) => [b.bookMd5, b]));
   let i = 0;
   while (i < events.length) {
-    if (!isServerGenerationCurrent(generation)) return;
+    if ((await getUserID()) !== userId || !isServerGenerationCurrent(generation)) return;
     let end = Math.min(i + PUSH_CHUNK, events.length);
     // Never split a start_time across chunks — advancing the push cursor past it
     // would drop the remaining same-second events (e.g. split-view) on resume.
@@ -64,9 +70,10 @@ export async function pushStats(stats: StatisticsDb, client: PushClient): Promis
       const b = bookByHash.get(e.bookMd5);
       if (b) chunkBooks.push(toWireBook(b));
     }
-    await client.pushChanges({ statBooks: chunkBooks, statPages: chunk.map(toWirePage) });
+    // The client checks the owner against the same session it uses for the POST.
+    await client.pushChanges({ statBooks: chunkBooks, statPages: chunk.map(toWirePage) }, userId);
     if (!isServerGenerationCurrent(generation)) return;
-    await stats.acknowledgeReadestPush(server, ids.slice(i, end), lastStart);
+    await stats.acknowledgeReadestPush(owner, ids.slice(i, end), lastStart, isCurrent);
     i = end;
   }
 }
