@@ -30,6 +30,7 @@ export default function PassphrasePrompt() {
   const [confirm, setConfirm] = useState('');
   const [error, setError] = useState('');
   const [checking, setChecking] = useState(false);
+  const pendingAnswer = useRef<PendingPrompt['resolve'] | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -43,10 +44,13 @@ export default function PassphrasePrompt() {
         setConfirm('');
         setError(promptError ? _(promptError) : '');
         setChecking(false);
+        pendingAnswer.current = resolve;
         setPending({ kind, resolve });
       });
     });
     setPassphraseDismisser(() => {
+      pendingAnswer.current?.(null);
+      pendingAnswer.current = null;
       setPending(null);
       setValue('');
       setConfirm('');

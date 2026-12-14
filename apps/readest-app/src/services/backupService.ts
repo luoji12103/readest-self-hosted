@@ -626,6 +626,7 @@ export async function restoreFromBackupZip(
   let booksAdded = 0;
   let booksUpdated = 0;
   const revivedBooks: RevivedBook[] = [];
+  const restored = new Map<string, Book>();
   // Plan first so progress can count the whole job: the config.json of a
   // book already in the library is merged in JS, every other entry is
   // extracted in one pass, then orphan books are imported from disk.
@@ -650,6 +651,7 @@ export async function restoreFromBackupZip(
       // deleted locally but present in the backup is "revived" — collect it
       // so its download state and updatedAt can be fixed up after the loop.
       const wasRevived = !!existingBook.deletedAt && !backupBook.deletedAt;
+      if (wasRevived) restored.set(existingBook.hash, { ...existingBook });
       Object.assign(existingBook, mergeBookMetadata(existingBook, backupBook));
       if (wasRevived) revivedBooks.push({ book: existingBook, backup: backupBook });
       booksUpdated++;
@@ -732,7 +734,8 @@ export async function restoreFromBackupZip(
   reviveRestoredBooks(revivedBooks);
 
   // Save merged library
-  await appService.saveLibraryBooks(currentBooks);
+  if (restored.size) await appService.saveLibraryBooks(currentBooks, { restored });
+  else await appService.saveLibraryBooks(currentBooks);
 
   // Restore global settings if the backup carries them. Blacklisted
   // fields are absent from the snapshot, so the current device keeps

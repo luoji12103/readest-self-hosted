@@ -5,6 +5,7 @@ import { getReplicaSync } from './replicaSync';
 import { encryptPackedFields } from './replicaCryptoMiddleware';
 import { isCredentialsSyncEnabled, isSyncCategoryEnabled } from './syncCategories';
 import type { FieldsObject, Hlc, ReplicaRow } from '@/types/replica';
+import { getServerGeneration, isServerGenerationCurrent } from '@/services/runtimeConfig';
 
 /**
  * Build + push a CRDT row for an upsert of a single replica record.
@@ -23,13 +24,15 @@ export const publishReplicaUpsert = async <T>(
   contentId: string,
   reincarnation?: string,
 ): Promise<void> => {
+  const generation = getServerGeneration();
+  if (!isServerGenerationCurrent(generation)) return;
   if (!isSyncCategoryEnabled(kind)) return;
   const ctx = getReplicaSync();
   if (!ctx) return;
   const adapter = getReplicaAdapter<T>(kind);
   if (!adapter) return;
   const userId = await getUserID();
-  if (!userId) return;
+  if (!userId || !isServerGenerationCurrent(generation)) return;
 
   const packed = adapter.pack(record);
   // Credentials meta-toggle (default OFF): when the user hasn't opted
@@ -50,6 +53,7 @@ export const publishReplicaUpsert = async <T>(
   // Encrypts the remaining encryptedFields in place. Locked session →
   // those fields are dropped from the push (sync without creds).
   await encryptPackedFields(packed, adapter.encryptedFields);
+  if (!isServerGenerationCurrent(generation)) return;
   let fields: FieldsObject = {};
   let maxFieldHlc: Hlc | null = null;
   for (const [key, value] of Object.entries(packed)) {
@@ -84,13 +88,15 @@ export const publishReplicaUpsert = async <T>(
  * authenticated.
  */
 export const publishReplicaDelete = async (kind: string, contentId: string): Promise<void> => {
+  const generation = getServerGeneration();
+  if (!isServerGenerationCurrent(generation)) return;
   if (!isSyncCategoryEnabled(kind)) return;
   const ctx = getReplicaSync();
   if (!ctx) return;
   const adapter = getReplicaAdapter(kind);
   if (!adapter) return;
   const userId = await getUserID();
-  if (!userId) return;
+  if (!userId || !isServerGenerationCurrent(generation)) return;
 
   const tombstoneHlc = ctx.hlc.next();
   const baseRow: ReplicaRow = {
@@ -123,13 +129,15 @@ export const publishReplicaManifest = async (
   files: { filename: string; byteSize: number; partialMd5: string; sha256?: string }[],
   reincarnation?: string,
 ): Promise<void> => {
+  const generation = getServerGeneration();
+  if (!isServerGenerationCurrent(generation)) return;
   if (!isSyncCategoryEnabled(kind)) return;
   const ctx = getReplicaSync();
   if (!ctx) return;
   const adapter = getReplicaAdapter(kind);
   if (!adapter) return;
   const userId = await getUserID();
-  if (!userId) return;
+  if (!userId || !isServerGenerationCurrent(generation)) return;
 
   const updatedAt = ctx.hlc.next();
   const row: ReplicaRow = {

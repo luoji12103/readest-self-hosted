@@ -3,6 +3,7 @@ import { useTransferStore, TransferItem } from '@/store/transferStore';
 import { useSettingsStore } from '@/store/settingsStore';
 import type { SystemSettings } from '@/types/settings';
 import { setCachedUserPlan } from '@/services/sync/cloudSyncProvider';
+import { clearCustomServerConfig, saveCustomServerConfig } from '@/services/customServerConfig';
 import { runFileBookDownload } from '@/services/sync/file/runLibrarySync';
 
 vi.mock('@/services/sync/file/runLibrarySync', () => ({
@@ -136,6 +137,53 @@ afterEach(() => {
 
 // ── Tests ────────────────────────────────────────────────────────────
 describe('TransferManager', () => {
+  test('retires active and queued Readest work without interrupting the ABS queue', async () => {
+    vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
+    const book = makeBook();
+    const abs = makeBook({ hash: 'abs', format: 'ABS' });
+    const appService = makeAppService();
+    let finishUpload!: () => void;
+    (appService['uploadBook'] as Mock).mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finishUpload = resolve;
+      }),
+    );
+    const updateBook = vi.fn();
+    await transferManager.initialize(
+      appService as never,
+      () => [book, abs],
+      updateBook,
+      translationFn,
+    );
+    const upload = transferManager.queueUpload(book)!;
+    await vi.waitFor(() => expect(appService['uploadBook']).toHaveBeenCalledOnce());
+    transferManager.pauseQueue();
+    const deletion = transferManager.queueDelete(book)!;
+    const offline = transferManager.queueAbsOfflineDownload(abs)!;
+    expect(useTransferStore.getState().transfers[deletion]?.status).toBe('pending');
+    expect(useTransferStore.getState().transfers[offline]?.status).toBe('pending');
+
+    try {
+      await saveCustomServerConfig({
+        serverBaseUrl: 'https://next.example.test',
+        apiBaseUrl: 'https://next.example.test',
+        fetchedAt: 1,
+      });
+      finishUpload();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(useTransferStore.getState().transfers[upload]).toBeUndefined();
+      expect(useTransferStore.getState().transfers[deletion]).toBeUndefined();
+      expect(useTransferStore.getState().transfers[offline]?.status).toBe('pending');
+      expect(appService['deleteBook']).not.toHaveBeenCalled();
+      expect(updateBook).not.toHaveBeenCalled();
+      expect(book.uploadedAt).toBeUndefined();
+    } finally {
+      await clearCustomServerConfig();
+      vi.unstubAllEnvs();
+    }
+  });
+
   // ── Singleton ────────────────────────────────────────────────────
   describe('getInstance / singleton', () => {
     test('always returns the same instance', async () => {

@@ -1,3 +1,4 @@
+import { getServerGeneration } from '@/services/customServerConfig';
 import { SyncError } from '@/libs/errors';
 import { isTauriAppPlatform } from '@/services/environment';
 import {
@@ -65,7 +66,12 @@ export class EphemeralPassphraseStore implements PassphraseStore {
  */
 export class TauriPassphraseStore implements PassphraseStore {
   async set(passphrase: string): Promise<void> {
-    const res = await setSyncPassphrase({ passphrase });
+    // Native exposes a single keychain slot. Tag saves after a switch so a
+    // delayed write or failed deletion cannot restore another server's secret.
+    const { authStorageId } = getServerGeneration();
+    const res = await setSyncPassphrase({
+      passphrase: authStorageId ? `${authStorageId}:${passphrase}` : passphrase,
+    });
     if (!res.success) {
       throw new SyncError(
         'CRYPTO_UNAVAILABLE',
@@ -76,12 +82,15 @@ export class TauriPassphraseStore implements PassphraseStore {
 
   async get(): Promise<string | null> {
     try {
+      const { authStorageId } = getServerGeneration();
       const res = await getSyncPassphrase();
       if (res.error) {
         console.warn('[passphrase] keychain get failed', res.error);
         return null;
       }
-      return res.passphrase ?? null;
+      if (!authStorageId) return res.passphrase ?? null;
+      const prefix = `${authStorageId}:`;
+      return res.passphrase?.startsWith(prefix) ? res.passphrase.slice(prefix.length) : null;
     } catch (err) {
       console.warn('[passphrase] keychain get threw', err);
       return null;

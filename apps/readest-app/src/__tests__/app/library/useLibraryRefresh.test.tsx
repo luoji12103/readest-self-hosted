@@ -31,7 +31,10 @@ import {
   setCachedCustomizationPurchased,
 } from '@/services/sync/cloudSyncProvider';
 
-vi.mock('@/services/runtimeConfig', () => ({ getRuntimeConfig: () => ({ selfHosted: false }) }));
+vi.mock('@/services/runtimeConfig', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/runtimeConfig')>()),
+  getRuntimeConfig: () => ({ selfHosted: false }),
+}));
 import { useLibraryRefresh } from '@/app/library/hooks/useLibraryRefresh';
 
 const defaults = DEFAULT_SYSTEM_SETTINGS as SystemSettings;

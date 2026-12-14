@@ -10,9 +10,21 @@ import {
   useEffect,
 } from 'react';
 import { User } from '@supabase/supabase-js';
-import { supabase } from '@/utils/supabase';
+import { getSupabaseClient } from '@/utils/supabase';
 import { clearStoredAuthSession } from '@/helpers/auth';
+import { useServerGeneration } from '@/hooks/useServerGeneration';
+import {
+  getServerGeneration,
+  isServerGenerationCurrent,
+  subscribeBeforeServerSwitch,
+  subscribeServerSwitch,
+} from '@/services/runtimeConfig';
+import {
+  setCachedCustomizationPurchased,
+  setCachedUserPlan,
+} from '@/services/sync/cloudSyncProvider';
 import posthog from 'posthog-js';
+import { getAppAuthStorageKey, getStoredAppUser } from '@/services/appAuthStorage';
 
 interface AuthContextType {
   token: string | null;
@@ -25,91 +37,115 @@ interface AuthContextType {
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
 export const AuthProvider = ({ children }: { children: ReactNode }) => {
-  const [token, setToken] = useState<string | null>(() => {
-    if (typeof window !== 'undefined') {
-      return localStorage.getItem('token');
-    }
-    return null;
+  const generation = useServerGeneration();
+  const [account, setAccount] = useState<{
+    token: string | null;
+    user: User | null;
+    generation: typeof generation;
+  } | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return {
+      token: localStorage.getItem(getAppAuthStorageKey('token', generation)),
+      user: getStoredAppUser(generation),
+      generation,
+    };
   });
-  const [user, setUser] = useState<User | null>(() => {
-    if (typeof window !== 'undefined') {
-      const userJson = localStorage.getItem('user');
-      return userJson ? JSON.parse(userJson) : null;
-    }
-    return null;
-  });
+  const active = account?.generation === generation && isServerGenerationCurrent(generation);
+  const token = active ? account.token : null;
+  const user = active ? account.user : null;
+
+  const resetAccount = useCallback(() => {
+    setCachedUserPlan(undefined);
+    setCachedCustomizationPurchased(false);
+    setAccount(null);
+  }, []);
 
   useEffect(() => {
-    const syncSession = (
-      session: { access_token: string; refresh_token: string; user: User } | null,
-    ) => {
-      if (session) {
-        console.log('Syncing session');
-        const { access_token, refresh_token, user } = session;
-        localStorage.setItem('token', access_token);
-        localStorage.setItem('refresh_token', refresh_token);
-        localStorage.setItem('user', JSON.stringify(user));
-        posthog.identify(user.id);
-        setToken(access_token);
-        setUser(user);
-      } else {
-        clearStoredAuthSession();
-        setToken(null);
-        setUser(null);
-      }
-    };
-    const refreshSession = async () => {
-      try {
-        await supabase.auth.refreshSession();
-      } catch {
-        syncSession(null);
-      }
-    };
+    let unbind: (() => void) | undefined;
+    const bind = () => {
+      const activeGeneration = getServerGeneration();
+      if (!isServerGenerationCurrent(activeGeneration)) return;
+      const auth = getSupabaseClient().auth;
+      let listening = true;
+      const syncSession = (
+        session: { access_token: string; refresh_token: string; user: User } | null,
+      ) => {
+        if (!listening || !isServerGenerationCurrent(activeGeneration)) return;
+        if (session) {
+          const { access_token, refresh_token, user } = session;
+          localStorage.setItem(getAppAuthStorageKey('token', activeGeneration), access_token);
+          localStorage.setItem(
+            getAppAuthStorageKey('refresh_token', activeGeneration),
+            refresh_token,
+          );
+          localStorage.setItem(
+            getAppAuthStorageKey('user', activeGeneration),
+            JSON.stringify(user),
+          );
+          posthog.identify(user.id);
+          setAccount({ token: access_token, user, generation: activeGeneration });
+        } else {
+          clearStoredAuthSession();
+          resetAccount();
+        }
+      };
 
-    const { data: subscription } = supabase.auth.onAuthStateChange((_, session) => {
-      syncSession(session);
+      const { data } = auth.onAuthStateChange((_, session) => syncSession(session));
+      unbind = () => {
+        listening = false;
+        data.subscription.unsubscribe();
+        unbind = undefined;
+      };
+      void auth.refreshSession().catch(() => syncSession(null));
+    };
+    const unsubscribeBefore = subscribeBeforeServerSwitch(() => {
+      unbind?.();
+      resetAccount();
+      posthog.reset();
     });
-
-    refreshSession();
+    const unsubscribeAfter = subscribeServerSwitch(bind);
+    bind();
     return () => {
-      subscription?.subscription.unsubscribe();
+      unbind?.();
+      unsubscribeBefore();
+      unsubscribeAfter();
     };
-  }, []);
+  }, [resetAccount]);
 
-  // setToken / setUser from useState are stable across renders, so the empty
-  // deps array is correct. Wrapping in useCallback (and only including stable
-  // refs in the deps) is what makes the useMemo below actually memoize the
-  // context value — without this, login/logout/refresh would be recreated on
-  // every render and the memo would always invalidate.
-  const login = useCallback((newToken: string, newUser: User) => {
-    console.log('Logging in');
-    setToken(newToken);
-    setUser(newUser);
-    localStorage.setItem('token', newToken);
-    localStorage.setItem('user', JSON.stringify(newUser));
-  }, []);
+  const login = useCallback(
+    (newToken: string, newUser: User) => {
+      if (!isServerGenerationCurrent(generation)) return;
+      setAccount({ token: newToken, user: newUser, generation });
+      localStorage.setItem(getAppAuthStorageKey('token', generation), newToken);
+      localStorage.setItem(getAppAuthStorageKey('user', generation), JSON.stringify(newUser));
+    },
+    [generation],
+  );
 
   const logout = useCallback(async () => {
-    console.log('Logging out');
+    if (!isServerGenerationCurrent(generation)) return;
+    const auth = getSupabaseClient().auth;
     try {
-      await supabase.auth.refreshSession();
+      await auth.refreshSession();
     } catch {
-    } finally {
-      await supabase.auth.signOut({ scope: 'local' });
-      clearStoredAuthSession();
-      setToken(null);
-      setUser(null);
+      // Continue local sign-out if the refresh failed.
     }
-  }, []);
+    if (!isServerGenerationCurrent(generation)) return;
+    await auth.signOut({ scope: 'local' });
+    if (!isServerGenerationCurrent(generation)) return;
+    clearStoredAuthSession();
+    resetAccount();
+  }, [generation, resetAccount]);
 
   const refresh = useCallback(async () => {
+    if (!isServerGenerationCurrent(generation)) return false;
     try {
-      const { data, error } = await supabase.auth.refreshSession();
-      return !error && !!data.session;
+      const { data, error } = await getSupabaseClient().auth.refreshSession();
+      return isServerGenerationCurrent(generation) && !error && !!data.session;
     } catch {
       return false;
     }
-  }, []);
+  }, [generation]);
 
   const value = useMemo(
     () => ({ token, user, login, logout, refresh }),

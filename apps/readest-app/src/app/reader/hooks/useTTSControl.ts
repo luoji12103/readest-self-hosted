@@ -11,6 +11,7 @@ import { useProofreadStore } from '@/store/proofreadStore';
 import { TransformContext } from '@/services/transformers/types';
 import { proofreadTransformer } from '@/services/transformers/proofread';
 import { useTranslation } from '@/hooks/useTranslation';
+import { getServerGeneration, isServerGenerationCurrent } from '@/services/runtimeConfig';
 import {
   ensureSharedAudioContext,
   TTSController,
@@ -933,8 +934,20 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
     // icon). Without this, both invocations race past the `await`s below and
     // end up creating two TTSController instances that speak simultaneously.
     if (isStartingTTSRef.current) return;
+    const server = getServerGeneration();
+    if (!isServerGenerationCurrent(server)) return;
     isStartingTTSRef.current = true;
     const generation = ++startGenerationRef.current;
+    const isCurrent = () =>
+      startGenerationRef.current === generation && isServerGenerationCurrent(server);
+    let startingController: TTSController | undefined;
+    // Release the player even if the engine or chapter is still opening. A
+    // detached reader may already have handed its controller to the manager.
+    const cancelStart = () => {
+      if (!startingController || startGenerationRef.current !== generation) return;
+      if (ttsControllerRef.current === startingController) void handleStop(bookKey);
+      else void ttsSessionManager.stopController(getBookHashFromKey(bookKey), startingController);
+    };
 
     try {
       const view = getView(bookKey);
@@ -1018,6 +1031,8 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         ttsController.bookKey = bookKey;
         ttsController.pairedAudiobook = bookData.config?.audiobook;
         ttsControllerRef.current = ttsController;
+        startingController = ttsController;
+        server.signal.addEventListener('abort', cancelStart, { once: true });
         setTtsController(ttsController);
         ttsSessionManager.claim(bookKey, ttsController, {
           bookKey,
@@ -1044,18 +1059,13 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         // Must precede init(): it decides whether this session plays the book's
         // own narration or a synthesized voice.
         ttsController.useNarration = viewSettings.ttsUseNarration ?? true;
+        if (!isCurrent()) return;
         await ttsController.init();
         // Turned off while the engines initialized: never touch the view a
         // newer session may own.
-        if (startGenerationRef.current !== generation) {
-          void ttsController.shutdown();
-          return;
-        }
+        if (!isCurrent()) return;
         await ttsController.initViewTTS(ttsFromIndex);
-        if (startGenerationRef.current !== generation) {
-          void ttsController.shutdown();
-          return;
-        }
+        if (!isCurrent()) return;
         const speechSection = view.renderer.getContents().find((x) => x.index === ttsFromIndex);
         const primaryLang =
           bookData.book.format === 'PDF'
@@ -1100,6 +1110,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
           // Narrating a selection is an ordinary session started at that point,
           // so it must not be treated as a one-shot utterance that stops the
           // session the moment the first clip ends.
+          if (!isCurrent()) return;
           ttsController.speak(ssml, oneTime && !narrateSelection, () => handleStop(bookKey));
           ttsController.setTargetLang(getTTSTargetLang() || '');
         } else {
@@ -1111,7 +1122,7 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         setTTSEnabled(bookKey, true);
       } catch (error) {
         // A start the user cancelled must not touch the session after it.
-        if (startGenerationRef.current !== generation) return;
+        if (!isCurrent()) return;
         // The full player may already be open (it opens before init): close
         // it with the mini player rather than leave dead controls up.
         onRequestHidePanel?.();
@@ -1124,6 +1135,14 @@ export const useTTSControl = ({ bookKey, onRequestHidePanel }: UseTTSControlProp
         console.error(error);
       }
     } finally {
+      server.signal.removeEventListener('abort', cancelStart);
+      if (startingController && startGenerationRef.current !== generation) {
+        // An engine can finish initializing after the earlier stop completed.
+        void ttsSessionManager.stopController(getBookHashFromKey(bookKey), startingController);
+      } else if (!isServerGenerationCurrent(server)) {
+        // Another window's storage write can precede the local abort event.
+        cancelStart();
+      }
       if (startGenerationRef.current === generation) isStartingTTSRef.current = false;
     }
   };

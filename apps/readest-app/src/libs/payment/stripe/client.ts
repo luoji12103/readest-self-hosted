@@ -3,7 +3,7 @@ import Stripe from 'stripe';
 import { loadStripe, Stripe as StripeClient } from '@stripe/stripe-js';
 import { getAPIBaseUrl, isTauriAppPlatform, isWebAppPlatform } from '@/services/environment';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import { getAccessToken } from '@/utils/access';
+import { fetchWithSession } from '@/utils/fetch';
 import { StripeProductMetadata } from '@/types/payment';
 import { AvailablePlan, PlanType } from '@/types/quota';
 
@@ -44,14 +44,12 @@ export const createStripeCheckoutSession = async (
   productId: string,
   planType: PlanType = 'subscription',
 ): Promise<StripeCheckoutResponse> => {
-  const token = await getAccessToken();
   const isEmbeddedCheckout = isTauriAppPlatform();
 
-  const response = await fetch(getStripeApiUrl('checkout'), {
+  const response = await fetchWithSession(getStripeApiUrl('checkout'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify({ priceId: productId, planType, embedded: isEmbeddedCheckout }),
   });
@@ -87,13 +85,10 @@ export const redirectToStripeCheckout = async (url?: string): Promise<void> => {
 export type StripePortalFlow = 'subscription_update';
 
 export const createStripePortalSession = async (flow?: StripePortalFlow) => {
-  const token = await getAccessToken();
-
-  const response = await fetch(getStripeApiUrl('portal'), {
+  const response = await fetchWithSession(getStripeApiUrl('portal'), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify(flow ? { flow } : {}),
   });

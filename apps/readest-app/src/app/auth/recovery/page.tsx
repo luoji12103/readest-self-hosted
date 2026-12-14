@@ -7,13 +7,20 @@ import { useThemeStore } from '@/store/themeStore';
 import { useTranslation } from '@/hooks/useTranslation';
 import { ThemeSupa } from '@supabase/auth-ui-shared';
 import { Auth } from '@supabase/auth-ui-react';
-import { supabase } from '@/utils/supabase';
+import { useServerGeneration } from '@/hooks/useServerGeneration';
+import {
+  isServerGenerationCurrent,
+  subscribeBeforeServerSwitch,
+} from '@/services/customServerConfig';
+import { getSupabaseClient } from '@/utils/supabase';
 
 export default function ResetPasswordPage() {
   const _ = useTranslation();
   const router = useRouter();
   const { login } = useAuth();
   const { isDarkMode } = useThemeStore();
+  const generation = useServerGeneration();
+  const client = getSupabaseClient();
 
   const getAuthLocalization = () => {
     return {
@@ -30,25 +37,35 @@ export default function ResetPasswordPage() {
   };
 
   useEffect(() => {
-    const { data: subscription } = supabase.auth.onAuthStateChange((event, session) => {
-      if (session?.access_token && session.user && event === 'USER_UPDATED') {
+    const {
+      data: { subscription },
+    } = client.auth.onAuthStateChange((event, session) => {
+      if (
+        isServerGenerationCurrent(generation) &&
+        session?.access_token &&
+        session.user &&
+        event === 'USER_UPDATED'
+      ) {
         login(session.access_token, session.user);
         const redirectTo = new URLSearchParams(window.location.search).get('redirect');
         router.push(redirectTo ?? '/library');
       }
     });
 
+    const unsubscribe = () => subscription.unsubscribe();
+    const stopBeforeSwitch = subscribeBeforeServerSwitch(unsubscribe);
     return () => {
-      subscription?.subscription.unsubscribe();
+      stopBeforeSwitch();
+      unsubscribe();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [router]);
+  }, [client, generation, login, router]);
 
   return (
     <div className='flex min-h-screen items-center justify-center'>
       <div className='w-full max-w-md p-8'>
         <Auth
-          supabaseClient={supabase}
+          key={generation.authStorageId ?? 'default'}
+          supabaseClient={client}
           view='update_password'
           appearance={{ theme: ThemeSupa }}
           theme={isDarkMode ? 'dark' : 'light'}

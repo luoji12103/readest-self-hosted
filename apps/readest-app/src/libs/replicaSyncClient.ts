@@ -1,3 +1,9 @@
+import {
+  getServerGeneration,
+  isServerGenerationCurrent,
+  type ServerGeneration,
+} from '@/services/customServerConfig';
+import { checkAbort, fetchForServer } from '@/utils/serverFetch';
 import { getAccessToken } from '@/utils/access';
 import { getAPIBaseUrl } from '@/services/environment';
 import { SyncError } from '@/libs/errors';
@@ -38,29 +44,39 @@ const parseErrorBody = async (response: Response): Promise<ErrorBody> => {
   }
 };
 
-const requireToken = async (): Promise<string> => {
+// Resolve the destination and capture its generation before reading the session.
+async function request(
+  generation: ServerGeneration,
+  url: string,
+  method: string,
+  operation: string,
+  payload?: object,
+): Promise<Response> {
   const token = await getAccessToken();
+  if (!isServerGenerationCurrent(generation))
+    throw new DOMException('Server changed', 'AbortError');
   if (!token) throw new SyncError('AUTH', 'Not authenticated');
-  return token;
-};
+  try {
+    return await fetchForServer(generation.signal, url, {
+      method,
+      redirect: 'error',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(payload && { 'Content-Type': 'application/json' }),
+      },
+      ...(payload && { body: JSON.stringify(payload) }),
+    });
+  } catch (cause) {
+    checkAbort(generation.signal);
+    throw new SyncError('SERVER', `Network failure during ${operation}`, { cause });
+  }
+}
 
 export class ReplicaSyncClient {
   async push(rows: ReplicaRow[]): Promise<ReplicaRow[]> {
     if (rows.length === 0) return [];
-    const token = await requireToken();
-    let response: Response;
-    try {
-      response = await fetch(ENDPOINT(), {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ rows }),
-      });
-    } catch (cause) {
-      throw new SyncError('SERVER', 'Network failure during push', { cause });
-    }
+    const generation = getServerGeneration();
+    const response = await request(generation, ENDPOINT(), 'POST', 'push', { rows });
     if (!response.ok) {
       const body = await parseErrorBody(response);
       const code = body.code ?? statusToDefaultCode(response.status);
@@ -69,23 +85,16 @@ export class ReplicaSyncClient {
       });
     }
     const data = (await response.json()) as { rows: ReplicaRow[] };
+    checkAbort(generation.signal);
     return data.rows ?? [];
   }
 
   async pull(kind: string, since: Hlc | null): Promise<ReplicaRow[]> {
-    const token = await requireToken();
+    const generation = getServerGeneration();
     const params = new URLSearchParams({ kind });
     if (since) params.set('since', since);
     const url = `${ENDPOINT()}?${params.toString()}`;
-    let response: Response;
-    try {
-      response = await fetch(url, {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-    } catch (cause) {
-      throw new SyncError('SERVER', 'Network failure during pull', { cause });
-    }
+    const response = await request(generation, url, 'GET', 'pull');
     if (response.status === 404) return [];
     if (!response.ok) {
       const body = await parseErrorBody(response);
@@ -95,6 +104,7 @@ export class ReplicaSyncClient {
       });
     }
     const data = (await response.json()) as { rows: ReplicaRow[] };
+    checkAbort(generation.signal);
     return data.rows ?? [];
   }
 
@@ -113,20 +123,8 @@ export class ReplicaSyncClient {
     cursors: { kind: string; since: Hlc | null }[],
   ): Promise<{ kind: string; rows: ReplicaRow[] }[]> {
     if (cursors.length === 0) return [];
-    const token = await requireToken();
-    let response: Response;
-    try {
-      response = await fetch(ENDPOINT(), {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ cursors }),
-      });
-    } catch (cause) {
-      throw new SyncError('SERVER', 'Network failure during batch pull', { cause });
-    }
+    const generation = getServerGeneration();
+    const response = await request(generation, ENDPOINT(), 'POST', 'batch pull', { cursors });
     if (!response.ok) {
       const body = await parseErrorBody(response);
       const code = body.code ?? statusToDefaultCode(response.status);
@@ -135,6 +133,7 @@ export class ReplicaSyncClient {
       });
     }
     const data = (await response.json()) as { results: { kind: string; rows: ReplicaRow[] }[] };
+    checkAbort(generation.signal);
     return data.results ?? [];
   }
 
@@ -155,6 +154,7 @@ export class ReplicaSyncClient {
    *   * `replicaKeysCache` holds the resolved value indefinitely for
    *     subsequent calls. Invalidated on every mutation we issue.
    */
+  private keysGeneration = getServerGeneration();
   private replicaKeysCache: ReplicaKeyRow[] | null = null;
   private replicaKeysInflight: Promise<ReplicaKeyRow[]> | null = null;
 
@@ -165,16 +165,8 @@ export class ReplicaSyncClient {
   }
 
   private async fetchReplicaKeys(): Promise<ReplicaKeyRow[]> {
-    const token = await requireToken();
-    let response: Response;
-    try {
-      response = await fetch(KEYS_ENDPOINT(), {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-    } catch (cause) {
-      throw new SyncError('SERVER', 'Network failure during replica-keys list', { cause });
-    }
+    const generation = getServerGeneration();
+    const response = await request(generation, KEYS_ENDPOINT(), 'GET', 'replica-keys list');
     if (!response.ok) {
       const body = await parseErrorBody(response);
       const code = body.code ?? statusToDefaultCode(response.status);
@@ -185,10 +177,16 @@ export class ReplicaSyncClient {
       );
     }
     const data = (await response.json()) as { rows: ReplicaKeyRow[] };
+    checkAbort(generation.signal);
     return data.rows ?? [];
   }
 
   async listReplicaKeys(): Promise<ReplicaKeyRow[]> {
+    const generation = getServerGeneration();
+    if (this.keysGeneration !== generation) {
+      this.invalidateReplicaKeysCache();
+      this.keysGeneration = generation;
+    }
     if (this.replicaKeysCache !== null) {
       // Defensive copy — callers occasionally mutate the returned array
       // (e.g., `[...rows].sort(...)`). Returning the cache directly
@@ -201,27 +199,20 @@ export class ReplicaSyncClient {
     }
     this.replicaKeysInflight = this.fetchReplicaKeys()
       .then((rows) => {
+        checkAbort(generation.signal);
         this.replicaKeysCache = rows;
         return rows;
       })
       .finally(() => {
-        this.replicaKeysInflight = null;
+        if (!generation.signal.aborted) this.replicaKeysInflight = null;
       });
     const rows = await this.replicaKeysInflight;
     return [...rows];
   }
 
   async forgetReplicaKeys(): Promise<void> {
-    const token = await requireToken();
-    let response: Response;
-    try {
-      response = await fetch(KEYS_ENDPOINT(), {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-    } catch (cause) {
-      throw new SyncError('SERVER', 'Network failure during replica-keys forget', { cause });
-    }
+    const generation = getServerGeneration();
+    const response = await request(generation, KEYS_ENDPOINT(), 'DELETE', 'replica-keys forget');
     if (!response.ok) {
       const body = await parseErrorBody(response);
       const code = body.code ?? statusToDefaultCode(response.status);
@@ -233,24 +224,15 @@ export class ReplicaSyncClient {
     }
     // Server side: every salt + every encrypted envelope is gone.
     // Local cache is now lying — clear it.
+    checkAbort(generation.signal);
     this.replicaKeysCache = [];
   }
 
   async createReplicaKey(alg: string): Promise<ReplicaKeyRow> {
-    const token = await requireToken();
-    let response: Response;
-    try {
-      response = await fetch(KEYS_ENDPOINT(), {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ alg }),
-      });
-    } catch (cause) {
-      throw new SyncError('SERVER', 'Network failure during replica-keys create', { cause });
-    }
+    const generation = getServerGeneration();
+    const response = await request(generation, KEYS_ENDPOINT(), 'POST', 'replica-keys create', {
+      alg,
+    });
     if (!response.ok) {
       const body = await parseErrorBody(response);
       const code = body.code ?? statusToDefaultCode(response.status);
@@ -261,6 +243,7 @@ export class ReplicaSyncClient {
       );
     }
     const data = (await response.json()) as { row: ReplicaKeyRow };
+    checkAbort(generation.signal);
     if (!data.row) {
       throw new SyncError('SERVER', 'replica-keys create returned no row');
     }

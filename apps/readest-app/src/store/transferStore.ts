@@ -27,6 +27,7 @@ export interface TransferItem {
   kind: TransferKind;
   bookHash: string;
   bookTitle: string;
+  readestServerId?: string | null | undefined;
   provider?: CloudSyncProviderKind;
   filePath?: string;
   replicaKind?: string;
@@ -68,6 +69,7 @@ interface TransferState {
     type: TransferType,
     priority?: number,
     isBackground?: boolean,
+    readestServerId?: string | null,
   ) => string;
   addReplicaTransfer: (
     replicaKind: string,
@@ -80,6 +82,7 @@ interface TransferState {
       files?: ReplicaTransferFile[];
       base?: BaseDir;
       reincarnation?: string;
+      readestServerId?: string | null | undefined;
     },
   ) => string;
   addFileTransfer: (provider: CloudSyncProviderKind, path: string, type: TransferType) => string;
@@ -188,13 +191,21 @@ export const useTransferStore = create<TransferState>((set, get) => ({
 
   setIsTransferQueueOpen: (isOpen) => set({ isTransferQueueOpen: isOpen }),
 
-  addTransfer: (bookHash, bookTitle, type, priority = 10, isBackground = false) => {
+  addTransfer: (
+    bookHash,
+    bookTitle,
+    type,
+    priority = 10,
+    isBackground = false,
+    readestServerId,
+  ) => {
     const id = generateTransferId();
     const transfer: TransferItem = {
       id,
       kind: 'book',
       bookHash,
       bookTitle,
+      readestServerId,
       type,
       status: 'pending',
       progress: 0,
@@ -222,6 +233,7 @@ export const useTransferStore = create<TransferState>((set, get) => ({
       kind: 'replica',
       bookHash: '',
       bookTitle: displayTitle,
+      readestServerId: opts.readestServerId,
       replicaKind,
       replicaId,
       replicaReincarnation: opts.reincarnation,

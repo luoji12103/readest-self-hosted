@@ -78,6 +78,12 @@ export interface BookLookupIndex {
  * that are bound by the AppService instance.
  */
 export interface ImportBookOptions {
+  /** Inbox imports publish the survivor and retirements together before removing old files. */
+  staged?: {
+    isCurrent: () => boolean;
+    retiredBooks: Book[];
+    cleanup?: () => Promise<void>;
+  };
   /** Whether to copy the file into the Books directory. Defaults to true. */
   saveBook?: boolean;
   /** Whether to extract and save a cover image. Defaults to true. */
@@ -759,6 +765,7 @@ export interface BookConfig {
   lastSyncedAtNotes?: number;
   lastPushedAtConfig?: number;
   lastPushedAtNotes?: number;
+  cloudSyncServerId?: string | undefined;
   foliateImportedAt?: number;
 
   updatedAt: number;

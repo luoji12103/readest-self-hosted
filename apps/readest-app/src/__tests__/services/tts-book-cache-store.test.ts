@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { clearCustomServerConfig, saveCustomServerConfig } from '@/services/customServerConfig';
 import type { BookConfig } from '@/types/book';
 import type { SystemSettings } from '@/types/settings';
 
@@ -288,6 +289,100 @@ describe('BookTTSCacheStore', () => {
     expect((pushedTo as unknown[])[1]).toBe((pulledTo as unknown[])[1]);
     bookData.getBookDataDestinations.mockReset();
     bookData.getBookDataDestinations.mockResolvedValue([]);
+  });
+
+  describe('switching servers during pack sync', () => {
+    const changeServer = () => {
+      const api = 'https://new.example.test';
+      saveCustomServerConfig({ serverBaseUrl: api, apiBaseUrl: api, fetchedAt: 1 });
+    };
+    beforeEach(() => {
+      bookData.getBookDataDestinations.mockReset().mockResolvedValue([{ id: 'readest' }]);
+      bookData.pullBookData.mockClear();
+      bookData.pushBookData.mockClear();
+      bookConfig.config = { updatedAt: 42 };
+      bookConfig.setConfig.mockClear();
+    });
+    afterEach(() => {
+      clearCustomServerConfig();
+      bookData.getBookDataDestinations.mockReset().mockResolvedValue([]);
+      bookConfig.config = null;
+    });
+
+    test('discards a late pull and queued pushes, then lists afresh for a new download', async () => {
+      const pulled = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      bookData.pullBookData.mockImplementationOnce(async (...args: unknown[]) => {
+        const listings = args[3] as Map<string, Set<string> | null>;
+        listings.set('readest', new Set(['1-a.mp3', '1-a.json']));
+        pulled.resolve();
+        await resume.promise;
+        return 1;
+      });
+      const store = new BookTTSCacheStore(appService, () => 'hash-queued', 1024 * 1024);
+      await store.open();
+      await pulled.promise;
+      await store.completeDownloadSections([]);
+      changeServer();
+      const fresh = { id: 'readest' };
+      bookData.getBookDataDestinations.mockResolvedValue([fresh]);
+      await store.completeDownloadSections([]);
+      resume.resolve();
+      await vi.waitFor(() => expect(bookData.pushBookData).toHaveBeenCalled());
+      expect(bookData.pushBookData).toHaveBeenCalledTimes(1);
+      expect(bookData.getBookDataDestinations).toHaveBeenCalledTimes(2);
+      const [, , destinations, listings] = bookData.pushBookData.mock.calls[0] as unknown[];
+      expect((destinations as unknown[])[0]).toBe(fresh);
+      expect(listings).toEqual(new Map());
+      expect(bookConfig.setConfig).not.toHaveBeenCalled();
+      expect(appService.saveBookConfig).not.toHaveBeenCalled();
+    });
+
+    test.each([
+      'save',
+      'auth',
+      'retry',
+    ])('does not publish an old pack record after a switch during %s', async (phase) => {
+      const paused = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const pause = () => {
+        paused.resolve();
+        return resume.promise;
+      };
+      auth.getUserID.mockResolvedValue('reader');
+      auth.getAccessToken.mockResolvedValue('token');
+      const send = vi.fn(async () => {
+        if (phase === 'retry') {
+          await pause();
+          return Response.json({ error: 'Offline' }, { status: 503 });
+        }
+        return Response.json({ configs: [], books: [], notes: [] });
+      });
+      vi.stubGlobal('fetch', send);
+      if (phase === 'save') vi.mocked(appService.saveBookConfig).mockImplementationOnce(pause);
+      if (phase === 'auth')
+        auth.getUserID.mockImplementationOnce(async () => {
+          await pause();
+          return 'reader';
+        });
+      bookData.pullBookData.mockImplementationOnce(async (...args: unknown[]) => {
+        const listings = args[3] as Map<string, Set<string> | null>;
+        listings.set('readest', new Set(['1-a.mp3', '1-a.json']));
+        return 0;
+      });
+      const store = new BookTTSCacheStore(appService, () => `hash-switch-${phase}`, 1024 * 1024);
+      await store.open();
+      await paused.promise;
+      changeServer();
+      bookData.getBookDataDestinations.mockResolvedValue([]);
+      resume.resolve();
+      // The next two rounds are serialized: the second starts only after the
+      // first has finished any retry it inherited from the previous login.
+      await store.completeDownloadSections([]);
+      await store.completeDownloadSections([]);
+      await vi.waitFor(() => expect(bookData.getBookDataDestinations).toHaveBeenCalledTimes(3));
+      expect(send).toHaveBeenCalledTimes(phase === 'retry' ? 1 : 0);
+    });
   });
 
   describe('with the packs recorded in the book config', () => {

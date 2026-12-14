@@ -17,7 +17,7 @@ import type { Book } from '@/types/book';
  */
 
 const appService = vi.hoisted(() => ({
-  saveLibraryBooks: vi.fn(async () => {}),
+  saveLibraryBooks: vi.fn(async (_books: Book[]) => {}),
   generateCoverImageUrl: vi.fn(async () => 'blob:cover'),
   downloadBookCovers: vi.fn(async () => {}),
 }));
@@ -139,12 +139,20 @@ describe('feed books and the cloud book channel (issue #5307)', () => {
   it('still skips an ordinary cloud row whose file was never uploaded', async () => {
     useLibraryStore.getState().setLibrary([]);
     useLibraryStore.setState({ libraryLoaded: true });
-    syncState.syncedBooks = [makeBook({ hash: 'plain-1', uploadedAt: null })];
+    // A valid peer in the batch lets us wait for a real publication even
+    // though the unuploaded row must not produce a write of its own.
+    syncState.syncedBooks = [
+      makeBook({ hash: 'plain-1', uploadedAt: null }),
+      makeBook({ hash: 'available', uploadedAt: 100 }),
+    ];
 
     renderHook(() => useBooksSync());
 
     await waitFor(() => expect(appService.saveLibraryBooks).toHaveBeenCalled());
-    expect(useLibraryStore.getState().library.map((book) => book.hash)).toEqual([]);
+    expect(useLibraryStore.getState().library.map((book) => book.hash)).toEqual(['available']);
+    expect(
+      appService.saveLibraryBooks.mock.calls.flatMap(([books]) => books.map((book) => book.hash)),
+    ).toEqual(['available']);
   });
 
   it('pushes the feed book to the cloud so peers can see it at all', async () => {

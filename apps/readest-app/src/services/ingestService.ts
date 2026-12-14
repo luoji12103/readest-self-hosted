@@ -1,4 +1,4 @@
-import type { Book, BookLookupIndex } from '@/types/book';
+import type { Book, BookLookupIndex, ImportBookOptions } from '@/types/book';
 import type { AppService, OsPlatform } from '@/types/system';
 import type { SystemSettings } from '@/types/settings';
 import { transferManager } from '@/services/transferManager';
@@ -6,8 +6,13 @@ import { isReadestCloudStorageActive } from '@/services/sync/cloudSyncProvider';
 import { normalizeFilePathForIndex } from '@/services/bookService';
 import { isContentURI, isValidURL } from '@/utils/misc';
 import { isPseStreamFileName } from '@/services/opds/pseStream';
+import {
+  getServerGeneration,
+  isServerGenerationCurrent,
+  type ServerGeneration,
+} from './runtimeConfig';
 
-export interface IngestFileDeps {
+export type IngestFileDeps = {
   appService: AppService;
   settings: SystemSettings;
   isLoggedIn: boolean;
@@ -21,7 +26,13 @@ export interface IngestFileDeps {
    * unavailable — in-place decisions will then proceed without this guard.
    */
   appBooksPrefix?: string | null;
-}
+} & (
+  | { serverGeneration?: undefined }
+  | {
+      serverGeneration: ServerGeneration;
+      commitBooks: (changes: Book[], original: Map<string, Book>) => Promise<void>;
+    }
+);
 
 export interface IngestFileOptions {
   /** A file path (desktop/mobile) or a File object (web). */
@@ -155,6 +166,7 @@ export async function ingestFile(
   deps: IngestFileDeps,
 ): Promise<Book | null> {
   const { appService, settings, isLoggedIn, appBooksPrefix } = deps;
+  const generation = deps.serverGeneration ?? getServerGeneration();
 
   const inPlaceRoots = settings.externalLibraryFolders ?? [];
   const inPlace = shouldImportInPlace(
@@ -202,12 +214,21 @@ export async function ingestFile(
     }
   }
 
+  // The inbox can become stale during any await, including document teardown.
+  // Stage its rows privately until we can publish all changes in one store update.
+  const staged: ImportBookOptions['staged'] = deps.serverGeneration
+    ? { isCurrent: () => isServerGenerationCurrent(generation), retiredBooks: [] }
+    : undefined;
+  if (staged && !staged.isCurrent()) return null;
+  const original = staged && new Map(opts.books.map((book) => [book.hash, book]));
   const book = await appService.importBook(opts.file, opts.books, {
-    lookupIndex: opts.lookupIndex,
+    ...(staged && { staged }),
+    lookupIndex: staged ? undefined : opts.lookupIndex,
     transient: opts.transient,
     inPlace,
   });
   if (!book) return null;
+  if (deps.serverGeneration && !isServerGenerationCurrent(generation)) return null;
 
   // Tri-state: undefined leaves whatever group the existing
   // (deduped) book already had untouched; an explicit string —
@@ -238,6 +259,13 @@ export async function ingestFile(
     }
   }
 
+  if (deps.serverGeneration && staged && original) {
+    await deps.commitBooks([book, ...staged.retiredBooks], original);
+    if (!staged.isCurrent()) return null;
+    await staged.cleanup?.();
+    if (!staged.isCurrent()) return null;
+  }
+
   // Sent books force the upload so they reach the user's other devices even
   // when book sync is off; normal library imports honor the Manage Sync
   // "book" toggle, which defaults on — upload unless the user turns it off.
@@ -256,6 +284,7 @@ export async function ingestFile(
   if (
     !opts.transient &&
     isLoggedIn &&
+    isServerGenerationCurrent(generation) &&
     !book.uploadedAt &&
     (opts.forceUpload || settings.syncCategories?.book !== false) &&
     isReadestCloudStorageActive(settings)

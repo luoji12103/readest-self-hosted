@@ -73,12 +73,22 @@ export interface FileSystem {
   readDir(path: string, base: BaseDir, extensions?: string[]): Promise<FileItem[]>;
   createDir(path: string, base: BaseDir, recursive?: boolean): Promise<void>;
   removeDir(path: string, base: BaseDir, recursive?: boolean): Promise<void>;
-  exists(path: string, base: BaseDir): Promise<boolean>;
+  exists(path: string, base: BaseDir, options?: { throwOnError?: boolean }): Promise<boolean>;
   stats(path: string, base: BaseDir): Promise<FileInfo>;
   getPrefix(base: BaseDir): Promise<string>;
 }
 
 export interface SaveLibraryBooksOptions {
+  /** Only these rows in the supplied shelf were edited by the caller. */
+  changedHashes?: ReadonlySet<string>;
+  /** Recheck the source generation and rows immediately before each file write. */
+  assertCurrent?: () => void;
+  /** Rows used to prepare an explicit import or resubscription. */
+  original?: ReadonlyMap<string, Book>;
+  /** Original tombstones intentionally restored from a backup or sync provider. */
+  restored?: ReadonlyMap<string, Book>;
+  /** Propagate Android storage permission denial when cleanup depends on a durable index. */
+  requirePersisted?: boolean;
   /**
    * Overwrite `library.json` with exactly the given set, allowing it to shrink.
    * Reserved for deliberate, authoritative rewrites (tombstone GC, explicit

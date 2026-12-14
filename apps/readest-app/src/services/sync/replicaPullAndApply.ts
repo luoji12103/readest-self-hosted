@@ -14,6 +14,7 @@ import {
 import { ensurePassphraseUnlocked, rememberVerificationSample } from './passphraseGate';
 import { isCredentialsSyncEnabled } from './syncCategories';
 import { cryptoSession } from '@/libs/crypto/session';
+import { getServerGeneration, isServerGenerationCurrent } from '@/services/runtimeConfig';
 
 export interface ReplicaLocalRecord {
   /**
@@ -134,6 +135,7 @@ const MANIFEST_FILE_TO_TRANSFER = (
 const applyRow = async <T extends ReplicaLocalRecord>(
   row: ReplicaRow,
   deps: PullAndApplyDeps<T>,
+  isCurrent: () => boolean,
 ): Promise<void> => {
   const local = deps.findByContentId(row.replica_id);
 
@@ -178,17 +180,21 @@ const applyRow = async <T extends ReplicaLocalRecord>(
     cipherTextsChanged(beforeDecrypt, localLastSeen);
   const hooks: DecryptRowHooks = {};
   if (needsPrompt) {
-    hooks.onLocked = (verifyWith) => ensurePassphraseUnlocked({ verifyWith, auto: true });
+    hooks.onLocked = async (verifyWith) => {
+      if (isCurrent()) await ensurePassphraseUnlocked({ verifyWith, auto: true });
+    };
   }
   if (!deps.silentDecrypt) {
     // A wrong passphrase must always be recoverable, fingerprint heuristic or
     // not: the session it came from claims to be unlocked, so the locked-path
     // prompt above never fires and the user would otherwise be stuck with an
     // undismissable "wrong passphrase" toast and nowhere to re-enter it.
-    hooks.onWrongPassphrase = (verifyWith) =>
-      ensurePassphraseUnlocked({ verifyWith, invalidate: true, auto: true });
+    hooks.onWrongPassphrase = async (verifyWith) => {
+      if (isCurrent()) await ensurePassphraseUnlocked({ verifyWith, invalidate: true, auto: true });
+    };
   }
   const decryptResult = await decryptRowFields(row.fields_jsonb, encryptedFields, undefined, hooks);
+  if (!isCurrent()) return;
   if (decryptResult.saltNotFound.length > 0 && deps.onSaltNotFound) {
     deps.onSaltNotFound(decryptResult.saltNotFound);
   }
@@ -250,6 +256,7 @@ const applyRow = async <T extends ReplicaLocalRecord>(
     }
   } else {
     bundleDir = needsBundleDir ? await deps.createBundleDir() : '';
+    if (!isCurrent()) return;
     const record = deps.adapter.unpackRow(row, bundleDir);
     if (!record) return;
     if (mergedLastSeen) record.lastSeenCipher = mergedLastSeen;
@@ -280,6 +287,7 @@ const applyRow = async <T extends ReplicaLocalRecord>(
   // some files would be missing.
   const filenames = row.manifest_jsonb.files.map((f) => f.filename);
   const allPresent = await deps.filesExist(bundleDir, filenames);
+  if (!isCurrent()) return;
   if (allPresent) return;
 
   const files = row.manifest_jsonb.files.map((f) =>
@@ -306,15 +314,22 @@ const applyRow = async <T extends ReplicaLocalRecord>(
 export const replicaPullAndApply = async <T extends ReplicaLocalRecord>(
   deps: PullAndApplyDeps<T>,
 ): Promise<void> => {
+  const generation = getServerGeneration();
+  const isCurrent = () => isServerGenerationCurrent(generation);
+  if (!isCurrent()) return;
   if (deps.isAuthenticated && !(await deps.isAuthenticated())) return;
+  if (!isCurrent()) return;
   if (deps.hydrateLocalStore) {
     await deps.hydrateLocalStore();
   }
+  if (!isCurrent()) return;
   const rows = await deps.pull();
   for (const row of rows) {
+    if (!isCurrent()) return;
     try {
-      await applyRow(row, deps);
+      await applyRow(row, deps, isCurrent);
     } catch (err) {
+      if (!isCurrent()) return;
       console.warn('replica pull row apply failed', { replicaId: row.replica_id, err });
     }
   }

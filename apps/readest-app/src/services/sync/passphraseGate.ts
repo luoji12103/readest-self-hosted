@@ -1,3 +1,5 @@
+import { checkAbort } from '@/utils/serverFetch';
+import { getServerGeneration, subscribeBeforeServerSwitch } from '@/services/customServerConfig';
 /**
  * Coordinates the passphrase prompt UI with the CryptoSession.
  *
@@ -188,6 +190,7 @@ export interface EnsureUnlockedDeps {
  * SyncError codes for crypto failures (CRYPTO_UNAVAILABLE, AUTH, ...).
  */
 export const ensurePassphraseUnlocked = async (deps: EnsureUnlockedDeps = {}): Promise<void> => {
+  const { signal } = getServerGeneration();
   const session = deps.session ?? defaultCryptoSession;
   const client = deps.client ?? replicaSyncClient;
   if (deps.auto && declined) {
@@ -222,13 +225,17 @@ export const ensurePassphraseUnlocked = async (deps: EnsureUnlockedDeps = {}): P
       // salt rows for this user. The gate doesn't try to silently
       // unlock — it always prompts; the kind argument lets the modal
       // render the right copy.
+      checkAbort(signal);
       const rows = await client.listReplicaKeys();
+      checkAbort(signal);
       const kind: PassphrasePromptKind = rows.length === 0 ? 'setup' : 'unlock';
       const verifyWith = deps.verifyWith ?? getVerificationSample();
 
       let error: string | undefined;
       for (;;) {
+        checkAbort(signal);
         const passphrase = await prompt(error ? { kind, error } : { kind });
+        checkAbort(signal);
         if (passphrase === null || passphrase === '') {
           declined = true;
           throw new SyncError('NO_PASSPHRASE', 'User cancelled the passphrase prompt');
@@ -251,11 +258,13 @@ export const ensurePassphraseUnlocked = async (deps: EnsureUnlockedDeps = {}): P
       // Burn the once-per-run recovery budget only on a recovery that
       // actually failed — a successful one, or one that simply joined the
       // prompt another caller had already opened, leaves it intact.
-      if (deps.auto && deps.invalidate) recoveryFailed = true;
+      if (!signal.aborted && deps.auto && deps.invalidate) recoveryFailed = true;
       throw err;
     } finally {
-      inflight = null;
-      dismisser?.();
+      if (!signal.aborted) {
+        inflight = null;
+        dismisser?.();
+      }
     }
   })();
 
@@ -272,3 +281,12 @@ export const __resetPassphraseGateForTests = (): void => {
   recoveryFailed = false;
   clearVerificationSample();
 };
+
+subscribeBeforeServerSwitch(({ external }) => {
+  if (inflight) dismisser?.();
+  inflight = null;
+  declined = false;
+  recoveryFailed = false;
+  verificationSample = null;
+  if (!external) clearVerificationSample();
+});

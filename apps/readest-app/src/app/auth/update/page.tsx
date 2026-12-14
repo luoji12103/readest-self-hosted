@@ -4,13 +4,16 @@ import { useRouter } from 'next/navigation';
 import { useAuth } from '@/context/AuthContext';
 import { useThemeStore } from '@/store/themeStore';
 import { useTranslation } from '@/hooks/useTranslation';
-import { supabase } from '@/utils/supabase';
+import { useServerGeneration } from '@/hooks/useServerGeneration';
+import { isServerGenerationCurrent } from '@/services/customServerConfig';
+import { getSupabaseClient } from '@/utils/supabase';
 
 export default function UpdateEmailPage() {
   const _ = useTranslation();
   const router = useRouter();
   const { user } = useAuth();
   const { isDarkMode } = useThemeStore();
+  const generation = useServerGeneration();
 
   const [email, setEmail] = useState('');
   const [loading, setLoading] = useState(false);
@@ -25,15 +28,17 @@ export default function UpdateEmailPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isServerGenerationCurrent(generation)) return;
     setLoading(true);
     setMessage('');
     setError('');
 
     try {
-      const { error: updateError } = await supabase.auth.updateUser({
+      const { error: updateError } = await getSupabaseClient().auth.updateUser({
         email: email,
       });
 
+      if (!isServerGenerationCurrent(generation)) return;
       if (updateError) throw updateError;
 
       setMessage(
@@ -43,6 +48,7 @@ export default function UpdateEmailPage() {
       );
       setEmail('');
     } catch (err) {
+      if (!isServerGenerationCurrent(generation)) return;
       setError(err instanceof Error ? err.message : _('Failed to update email'));
     } finally {
       setLoading(false);

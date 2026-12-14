@@ -15,6 +15,7 @@ vi.mock('@/libs/storage', () => ({
 }));
 
 import { deleteBook } from '@/services/cloudService';
+import { clearCustomServerConfig, saveCustomServerConfig } from '@/services/customServerConfig';
 import type { Book } from '@/types/book';
 import type { FileSystem } from '@/types/system';
 
@@ -25,7 +26,7 @@ const makeBook = (): Book =>
 beforeEach(() => {
   listFilesMock.mockReset();
   purgeFilesMock.mockReset().mockResolvedValue({});
-  deleteCloudFileMock.mockReset();
+  deleteCloudFileMock.mockReset().mockResolvedValue(undefined);
 });
 
 describe('deleteBook from Readest Cloud', () => {
@@ -85,5 +86,30 @@ describe('deleteBook from Readest Cloud', () => {
     const book = makeBook();
     await expect(deleteBook(fs, book, 'cloud')).resolves.toBeUndefined();
     expect(book.uploadedAt).toBeNull();
+  });
+
+  test('does not purge an old cloud listing after switching servers', async () => {
+    let finishListing!: (value: { files: { file_key: string }[] }) => void;
+    listFilesMock.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishListing = resolve;
+      }),
+    );
+    try {
+      await deleteBook(fs, makeBook(), 'cloud');
+      expect(listFilesMock).toHaveBeenCalledOnce();
+      await saveCustomServerConfig({
+        serverBaseUrl: 'https://new.example.test',
+        apiBaseUrl: 'https://new.example.test',
+        fetchedAt: 1,
+      });
+      finishListing({ files: [{ file_key: 'u1/Readest/Books/h/tts/a.mp3' }] });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(deleteCloudFileMock).toHaveBeenCalledTimes(2);
+      expect(purgeFilesMock).not.toHaveBeenCalled();
+    } finally {
+      await clearCustomServerConfig();
+    }
   });
 });

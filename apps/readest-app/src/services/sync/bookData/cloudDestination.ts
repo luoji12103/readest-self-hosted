@@ -1,4 +1,5 @@
 import { CLOUD_BOOKS_SUBDIR } from '@/services/constants';
+import { getServerGeneration, isServerGenerationCurrent } from '@/services/runtimeConfig';
 import { deleteFile as deleteCloudFile, downloadFile, listAllFiles } from '@/libs/storage';
 import type { AppService } from '@/types/system';
 import { isBookDataFileKey } from '@/utils/bookDataKey';
@@ -11,6 +12,11 @@ const OUTBOX_DIR = 'book-data-outbox';
 const INBOX_DIR = 'book-data-inbox';
 
 export const createReadestCloudDestination = (appService: AppService): BookDataDestination => {
+  const generation = getServerGeneration();
+  const assertCurrent = () => {
+    if (!isServerGenerationCurrent(generation))
+      throw new DOMException('Server changed', 'AbortError');
+  };
   const cloudPathOf = (bookHash: string, kind: string, name: string) =>
     `${CLOUD_BOOKS_SUBDIR}/${bookHash}/${kind}/${name}`;
 
@@ -21,8 +27,10 @@ export const createReadestCloudDestination = (appService: AppService): BookDataD
     // file-sync backend holds (#5084). Throws on a failed listing, so push
     // skips Readest Cloud instead of uploading everything again.
     async list(bookHash, kind) {
+      assertCurrent();
       const folder = `/${bookHash}/${kind}/`;
       const files = await listAllFiles({ bookHash });
+      assertCurrent();
       let hasBook = false;
       const names = new Set<string>();
       for (const { file_key } of files) {
@@ -37,12 +45,16 @@ export const createReadestCloudDestination = (appService: AppService): BookDataD
       return hasBook ? names : null;
     },
     async read(bookHash, kind, name) {
+      if (!isServerGenerationCurrent(generation)) return null;
       const lfp = `${INBOX_DIR}/${name}`;
       try {
         await appService.createDir(INBOX_DIR, 'Cache', true);
         const dst = await appService.resolveFilePath(lfp, 'Cache');
-        await downloadFile({ appService, cfp: cloudPathOf(bookHash, kind, name), dst });
-        return (await appService.readFile(lfp, 'Cache', 'binary')) as ArrayBuffer;
+        assertCurrent();
+        await downloadFile({ appService, cfp: cloudPathOf(bookHash, kind, name), dst, generation });
+        assertCurrent();
+        const bytes = (await appService.readFile(lfp, 'Cache', 'binary')) as ArrayBuffer;
+        return isServerGenerationCurrent(generation) ? bytes : null;
       } catch {
         return null;
       } finally {
@@ -50,16 +62,22 @@ export const createReadestCloudDestination = (appService: AppService): BookDataD
       }
     },
     async write(bookHash, kind, name, body) {
+      assertCurrent();
       const lfp = `${OUTBOX_DIR}/${name}`;
       const cfp = cloudPathOf(bookHash, kind, name);
-      await appService.writeFile(lfp, 'Cache', body);
       try {
-        await appService.uploadFileToCloud(lfp, cfp, 'Cache', () => {}, bookHash);
-      } catch (err) {
-        // The upload route records the file before its bytes land; drop that
-        // row so a listing never shows a file with nothing behind it.
-        await deleteCloudFile(cfp).catch(() => {});
-        throw err;
+        await appService.writeFile(lfp, 'Cache', body);
+        assertCurrent();
+        try {
+          await appService.uploadFileToCloud(lfp, cfp, 'Cache', () => {}, bookHash);
+        } catch (err) {
+          // The upload route records the file before its bytes land; drop that
+          // row only on the server that reserved it. A native upload may finish
+          // after a switch and report cancellation even though its bytes landed.
+          if (isServerGenerationCurrent(generation)) await deleteCloudFile(cfp);
+          throw err;
+        }
+        assertCurrent();
       } finally {
         await appService.deleteFile(lfp, 'Cache').catch(() => {});
       }

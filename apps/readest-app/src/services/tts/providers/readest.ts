@@ -1,4 +1,10 @@
 import type { TTSWordBoundary } from '@/libs/edgeTTS';
+import {
+  getServerGeneration,
+  isServerGenerationCurrent,
+  type ServerGeneration,
+} from '@/services/customServerConfig';
+import { anySignal } from '@/services/reedy/runtime/abort';
 import { getReadestVoiceAPIBaseUrl } from '@/services/environment';
 import { getAccessToken, getSubscriptionPlan, isVoiceTierInPlan } from '@/utils/access';
 import { fetchWithAuth } from '@/utils/fetch';
@@ -191,7 +197,8 @@ export class ReadestVoiceProvider implements SpeechProvider {
     listen: newLane('listen'),
     download: newLane('download'),
   };
-  readonly #watched = new WeakSet<AbortSignal>();
+  #generation: ServerGeneration | null = null;
+  readonly #callers = new WeakMap<AbortSignal, AbortSignal>();
 
   // `events` receives tts-quota-exceeded.
   constructor(events?: EventTarget) {
@@ -235,6 +242,8 @@ export class ReadestVoiceProvider implements SpeechProvider {
     signal: AbortSignal,
     options?: PrefetchOptions,
   ): Promise<SpeechSynthesisResult> {
+    signal = this.bindSignal(signal);
+    if (!this.#acceptCaller(signal)) return Promise.reject(abortError());
     if (this.#quotaExhausted()) {
       this.#noticeQuota();
       return Promise.reject(new SpeechSynthesisFatalError(DAILY_QUOTA_EXCEEDED));
@@ -246,11 +255,10 @@ export class ReadestVoiceProvider implements SpeechProvider {
         new SpeechSynthesisPermanentError('no Readest Voice for this language'),
       );
     }
-    if (signal.aborted) return Promise.reject(abortError());
     const background = !!options?.background;
     let entry = this.#entries.get(entryKey(req));
     if (entry) {
-      this.#want(entry, signal);
+      entry.wanted.add(signal);
       if (!background) entry.background = false;
     } else {
       entry = this.#enqueue(req, this.#lanes.listen, signal, background, !background);
@@ -276,14 +284,15 @@ export class ReadestVoiceProvider implements SpeechProvider {
     signal: AbortSignal,
     options?: PrefetchOptions,
   ): void {
-    if (this.#quotaExhausted() || signal.aborted) return;
+    signal = this.bindSignal(signal);
+    if (!this.#acceptCaller(signal) || this.#quotaExhausted()) return;
     const background = lane === 'listen' && !!options?.background;
     const onDelivered = options?.onDelivered;
     for (const req of reqs) {
       if (!req.voice) continue;
       let entry = this.#entries.get(entryKey(req));
       if (entry) {
-        this.#want(entry, signal);
+        entry.wanted.add(signal);
         if (lane === 'download') this.#takeListenPreload(entry);
         if (!background) entry.background = false;
       } else {
@@ -315,15 +324,61 @@ export class ReadestVoiceProvider implements SpeechProvider {
   }
 
   async shutdown(): Promise<void> {
+    this.#clearRequests();
+  }
+
+  // Both lanes and their retries belong to one server. An outer playback retry
+  // can reuse a caller signal after a switch; only a new caller can start on B.
+  bindSignal(signal: AbortSignal): AbortSignal {
+    const existing = this.#callers.get(signal);
+    if (existing || signal.aborted) return existing ?? signal;
+    const server = getServerGeneration().signal;
+    if (server.aborted) return server;
+    const bound =
+      typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([signal, server])
+        : this.#combineSignals(signal, server);
+    this.#callers.set(signal, bound);
+    this.#callers.set(bound, bound);
+    bound.addEventListener('abort', () => this.#onAbort(bound), { once: true });
+    return bound;
+  }
+
+  // Older WebViews lack AbortSignal.any. Release the server listener as soon
+  // as this paragraph ends rather than retaining every paragraph until switch.
+  #combineSignals(caller: AbortSignal, server: AbortSignal): AbortSignal {
+    const { signal, cleanup } = anySignal(caller, server);
+    signal.addEventListener('abort', cleanup, { once: true });
+    return signal;
+  }
+
+  #acceptCaller(signal: AbortSignal) {
+    const generation = getServerGeneration();
+    if (signal.aborted || !isServerGenerationCurrent(generation)) return false;
+    if (!this.#generation) {
+      this.#generation = generation;
+      generation.signal.addEventListener('abort', this.#clearRequests, { once: true });
+    }
+    return true;
+  }
+
+  #clearRequests = () => {
+    this.#generation?.signal.removeEventListener('abort', this.#clearRequests);
+    this.#generation = null;
+    this.#jobsAvailable = null;
+    this.#quotaExhaustedAt = 0;
+    this.#quotaNoticeAt = 0;
     for (const lane of Object.values(this.#lanes)) {
       if (lane.retryTimer) clearTimeout(lane.retryTimer);
       lane.retryTimer = null;
       lane.queue = [];
       for (const window of lane.inflight) window.controller.abort();
+      lane.inflight = [];
+      lane.sizeIndex = 0;
     }
     for (const entry of this.#entries.values()) this.#settle(entry, abortError());
     this.#entries.clear();
-  }
+  };
 
   // Every offered voice, for readers on any plan: the ones the plan lacks stay
   // listed but disabled, so the picker shows what an upgrade unlocks. The
@@ -379,7 +434,7 @@ export class ReadestVoiceProvider implements SpeechProvider {
       key: entryKey(req),
       req,
       background,
-      wanted: new Set(),
+      wanted: new Set([signal]),
       settled: false,
       promise,
       resolve,
@@ -388,7 +443,6 @@ export class ReadestVoiceProvider implements SpeechProvider {
     this.#entries.set(entry.key, entry);
     if (front) lane.queue.unshift(entry);
     else lane.queue.push(entry);
-    this.#want(entry, signal);
     return entry;
   }
 
@@ -402,13 +456,6 @@ export class ReadestVoiceProvider implements SpeechProvider {
     if (index < 0 || !entry.background) return;
     listen.queue.splice(index, 1);
     this.#lanes.download.queue.push(entry);
-  }
-
-  #want(entry: Entry, signal: AbortSignal) {
-    entry.wanted.add(signal);
-    if (this.#watched.has(signal)) return;
-    this.#watched.add(signal);
-    signal.addEventListener('abort', () => this.#onAbort(signal), { once: true });
   }
 
   // A caller went away (stop, seek, voice change, cancelled download).
@@ -452,6 +499,12 @@ export class ReadestVoiceProvider implements SpeechProvider {
   }
 
   #pump(lane: Lane) {
+    const generation = this.#generation;
+    if (!generation) return;
+    if (!isServerGenerationCurrent(generation)) {
+      this.#clearRequests();
+      return;
+    }
     if (lane.retryTimer) return;
     lane.queue = lane.queue.filter((e) => !e.settled && e.wanted.size > 0);
     const [current] = lane.inflight;
@@ -471,7 +524,7 @@ export class ReadestVoiceProvider implements SpeechProvider {
     while (lane.inflight.length < (jobs && this.#jobsAvailable ? DOWNLOAD_JOBS : 1)) {
       const entries = this.#takeWindow(lane);
       if (!entries.length) return;
-      void this.#runWindow(lane, entries, jobs);
+      void this.#runWindow(lane, entries, jobs, generation);
     }
   }
 
@@ -506,7 +559,7 @@ export class ReadestVoiceProvider implements SpeechProvider {
     return picked;
   }
 
-  async #runWindow(lane: Lane, entries: Entry[], job: boolean) {
+  async #runWindow(lane: Lane, entries: Entry[], job: boolean, generation: ServerGeneration) {
     const controller = new AbortController();
     const window = { entries, controller };
     lane.inflight.push(window);
@@ -522,7 +575,7 @@ export class ReadestVoiceProvider implements SpeechProvider {
         segments: [...byId].map(([id, e]) => ({ id, text: e.req.text, voice: e.req.voice })),
       });
       const body = job
-        ? await this.#collectJob(request, controller.signal)
+        ? await this.#collectJob(request, controller.signal, generation)
         : (
             await fetchWithAuth(`${getReadestVoiceAPIBaseUrl()}/tts/readest/stream`, {
               method: 'POST',
@@ -533,7 +586,8 @@ export class ReadestVoiceProvider implements SpeechProvider {
           ).body;
       if (!body) throw new Error('UPSTREAM_FAILED');
       let endError: string | undefined;
-      for await (const raw of readNDJSON(body)) {
+      for await (const raw of readNDJSON(body, generation.signal)) {
+        if (!isServerGenerationCurrent(generation)) throw abortError();
         const line = raw as WindowLine;
         if (line.done) {
           endError = typeof line.error === 'string' ? line.error : undefined;
@@ -566,6 +620,7 @@ export class ReadestVoiceProvider implements SpeechProvider {
         if (!entry.settled) this.#fail(entry, new Error(endError ?? 'UPSTREAM_FAILED'));
       }
     } catch (error) {
+      if (!isServerGenerationCurrent(generation)) return;
       const unanswered = entries.filter((e) => !e.settled);
       if (controller.signal.aborted) {
         // Preempted or withdrawn: put back whatever is still wanted.
@@ -591,12 +646,12 @@ export class ReadestVoiceProvider implements SpeechProvider {
       }
     } finally {
       lane.inflight = lane.inflight.filter((w) => w !== window);
-      if (busy) {
+      if (busy && isServerGenerationCurrent(generation)) {
         lane.retryTimer = setTimeout(() => {
           lane.retryTimer = null;
           this.#pump(lane);
         }, BUSY_RETRY_MS);
-      } else {
+      } else if (generation === this.#generation) {
         this.#pump(lane);
       }
     }
@@ -605,7 +660,7 @@ export class ReadestVoiceProvider implements SpeechProvider {
   // A download job: submitted, then collected once a worker has finished it.
   // The result is the NDJSON a stream window sends. Nobody wanting the window
   // any more cancels the job, so its worker stops too.
-  async #collectJob(request: string, signal: AbortSignal) {
+  async #collectJob(request: string, signal: AbortSignal, generation: ServerGeneration) {
     const jobs = `${getReadestVoiceAPIBaseUrl()}/tts/readest/jobs`;
     const submitted = await fetchWithAuth(jobs, {
       method: 'POST',
@@ -614,17 +669,20 @@ export class ReadestVoiceProvider implements SpeechProvider {
       signal,
     });
     const { jobId } = (await submitted.json()) as { jobId: string };
+    if (signal.aborted || !isServerGenerationCurrent(generation)) throw abortError();
     if (!this.#jobsAvailable) {
       this.#jobsAvailable = true;
       this.#pumpAll();
     }
     const cancel = () => {
+      if (!isServerGenerationCurrent(generation)) return;
       fetchWithAuth(`${jobs}/${jobId}`, { method: 'DELETE' }).catch(() => {});
     };
     signal.addEventListener('abort', cancel, { once: true });
     try {
       for (;;) {
         // Long-polls; 202 while the job runs.
+        if (!isServerGenerationCurrent(generation)) throw abortError();
         const res = await fetchWithAuth(`${jobs}/${jobId}`, { method: 'GET', signal });
         if (res.status !== 202) return res.body;
       }

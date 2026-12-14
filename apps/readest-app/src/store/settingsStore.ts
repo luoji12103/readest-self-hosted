@@ -5,6 +5,12 @@ import { SystemSettings } from '@/types/settings';
 import { EnvConfigType } from '@/services/environment';
 import { initDayjs } from '@/utils/time';
 import { broadcastGlobalSettings } from '@/utils/settingsSync';
+import {
+  isServerGenerationCurrent,
+  subscribeServerSwitch,
+  type ServerGeneration,
+} from '@/services/runtimeConfig';
+import { syncSettingsForCurrentServer } from '@/services/sync/syncServerState';
 
 export type FontPanelView = 'main-fonts' | 'custom-fonts';
 
@@ -29,7 +35,11 @@ interface SettingsState {
    */
   requestedSubPage: string | null;
   setSettings: (settings: SystemSettings) => void;
-  saveSettings: (envConfig: EnvConfigType, settings: SystemSettings) => Promise<void>;
+  saveSettings: (
+    envConfig: EnvConfigType,
+    settings: SystemSettings,
+    generation?: ServerGeneration,
+  ) => Promise<void>;
   setSettingsDialogBookKey: (bookKey: string) => void;
   setSettingsDialogOpen: (open: boolean) => void;
   setFontPanelView: (view: FontPanelView) => void;
@@ -48,25 +58,31 @@ export const useSettingsStore = create<SettingsState>((set) => ({
   activeSettingsItemId: null,
   requestedPanel: null,
   requestedSubPage: null,
-  setSettings: (settings) =>
-    set((state) => ({
-      // An unrelated `{ ...settings, someField }` write carries the very state
-      // already stored, so skip the merge and keep the reference stable — the
-      // library memoizes whole-shelf derivations on it.
-      settings:
-        state.settings.bookshelves && state.settings.bookshelves !== settings.bookshelves
-          ? {
-              ...settings,
-              bookshelves: mergeBookshelfStates(state.settings.bookshelves, settings.bookshelves),
-            }
-          : settings,
-    })),
-  saveSettings: async (envConfig: EnvConfigType, settings: SystemSettings) => {
+  setSettings: (incomingSettings) =>
+    set((state) => {
+      const settings = syncSettingsForCurrentServer(incomingSettings);
+      return {
+        // An unrelated `{ ...settings, someField }` write carries the very state
+        // already stored, so skip the merge and keep the reference stable — the
+        // library memoizes whole-shelf derivations on it.
+        settings:
+          state.settings.bookshelves && state.settings.bookshelves !== settings.bookshelves
+            ? {
+                ...settings,
+                bookshelves: mergeBookshelfStates(state.settings.bookshelves, settings.bookshelves),
+              }
+            : settings,
+      };
+    }),
+  saveSettings: async (envConfig, settings, generation) => {
     const appService = await envConfig.getAppService();
-    await appService.saveSettings(settings);
+    if (generation && !isServerGenerationCurrent(generation)) return;
+    const current = syncSettingsForCurrentServer(settings);
+    await appService.saveSettings(current);
+    if (generation && !isServerGenerationCurrent(generation)) return;
     // Keep other open windows' in-memory global settings in sync so a stale
     // window doesn't clobber this write on its next save (issue #4580).
-    void broadcastGlobalSettings(settings);
+    void broadcastGlobalSettings(current);
   },
   setSettingsDialogBookKey: (bookKey) => set({ settingsDialogBookKey: bookKey }),
   setSettingsDialogOpen: (open) => set({ isSettingsDialogOpen: open }),
@@ -81,3 +97,8 @@ export const useSettingsStore = create<SettingsState>((set) => ({
     initDayjs(locale);
   },
 }));
+
+subscribeServerSwitch(() => {
+  const { settings, setSettings } = useSettingsStore.getState();
+  setSettings(settings);
+});

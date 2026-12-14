@@ -3,6 +3,12 @@ import { SystemSettings } from '@/types/settings';
 import { Book, BookConfig, BookFormat, BookNote } from '@/types/book';
 import { EnvConfigType } from '@/services/environment';
 import { BookDoc } from '@/libs/document';
+import {
+  isServerGenerationCurrent,
+  subscribeServerSwitch,
+  type ServerGeneration,
+} from '@/services/runtimeConfig';
+import { syncBookConfigForCurrentServer } from '@/services/sync/syncServerState';
 import { useLibraryStore } from './libraryStore';
 
 // Throttle library.json writes triggered by per-book saveConfig.
@@ -76,6 +82,7 @@ interface BookDataState {
     bookKey: string,
     config: BookConfig,
     settings: SystemSettings,
+    generation?: ServerGeneration,
   ) => Promise<void>;
   updateBooknotes: (key: string, booknotes: BookNote[]) => BookConfig | undefined;
   getBookData: (keyOrId: string) => BookData | null;
@@ -135,7 +142,7 @@ export const useBookDataStore = create<BookDataState>((set, get) => ({
           ...state.booksData,
           [id]: {
             ...state.booksData[id]!,
-            config: { ...config, ...update },
+            config: { ...syncBookConfigForCurrentServer(config), ...update },
           },
         },
       };
@@ -146,8 +153,10 @@ export const useBookDataStore = create<BookDataState>((set, get) => ({
     bookKey: string,
     config: BookConfig,
     settings: SystemSettings,
+    generation?: ServerGeneration,
   ) => {
     const appService = await envConfig.getAppService();
+    if (generation && !isServerGenerationCurrent(generation)) return;
     const { library, hashIndex, setLibrary } = useLibraryStore.getState();
     const hash = bookKey.split('-')[0]!;
     const idx = hashIndex.get(hash);
@@ -218,3 +227,14 @@ export const useBookDataStore = create<BookDataState>((set, get) => ({
     return updatedConfig;
   },
 }));
+
+subscribeServerSwitch(() => {
+  useBookDataStore.setState(({ booksData }) => ({
+    booksData: Object.fromEntries(
+      Object.entries(booksData).map(([id, data]) => [
+        id,
+        data.config ? { ...data, config: syncBookConfigForCurrentServer(data.config) } : data,
+      ]),
+    ),
+  }));
+});

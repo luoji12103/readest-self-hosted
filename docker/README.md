@@ -192,6 +192,28 @@ migrations directory, so adding a migration file needs no compose change.
 
 ---
 
+## Native sign-in after switching servers
+
+For desktop and mobile sign-in, keep your existing web redirects and include both
+`readest://auth-callback` and `readest://auth-callback\?readest-server=*` in
+`ADDITIONAL_REDIRECT_URLS`. GoTrue matches the query string as part of the URL.
+The backslash makes `?` literal in the glob; the actual redirect looks like
+`readest://auth-callback?readest-server=<UUID>`.
+
+When upgrading an existing installation, edit `docker/.env` (updating the example
+file does not change it). Append the two comma-separated rules below, omitting
+any already present, then run `docker compose up -d --force-recreate auth` from
+`docker/` and start a new sign-in from the app.
+
+```text
+readest://auth-callback,readest://auth-callback\?readest-server=*
+```
+
+The bare rule supports older clients and the initial server. After a switch or
+reset, the app checks the server identifier before accepting a session. With only
+the bare rule, GoTrue may redirect to the website instead. The app cannot safely
+retry with a bare callback because it could belong to a previous server.
+
 ## Serving from a custom domain
 
 the browser talks to three of these services directly, so each needs a URL that
@@ -211,7 +233,7 @@ putting everything on one origin also means no cross-origin requests at all:
 HOST_IP=your-domain.com
 SITE_URL=https://your-domain.com
 API_EXTERNAL_URL=https://your-domain.com
-ADDITIONAL_REDIRECT_URLS=https://your-domain.com/**
+ADDITIONAL_REDIRECT_URLS=https://your-domain.com/**,readest://auth-callback,readest://auth-callback\?readest-server=*
 SUPABASE_PUBLIC_URL=https://your-domain.com
 S3_PUBLIC_ENDPOINT=https://your-domain.com
 ```

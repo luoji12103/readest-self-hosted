@@ -1,5 +1,12 @@
-import { User } from '@supabase/supabase-js';
-import { resetSupabaseClientCache, supabase } from '@/utils/supabase';
+import type { User } from '@supabase/supabase-js';
+import { getAppAuthStorageKey } from '@/services/appAuthStorage';
+import {
+  getServerGeneration,
+  isServerGenerationCurrent,
+  subscribeBeforeServerSwitch,
+} from '@/services/customServerConfig';
+import type { ServerGeneration } from '@/services/customServerConfig';
+import { getSupabaseClient } from '@/utils/supabase';
 
 interface UseAuthCallbackOptions {
   accessToken?: string | null;
@@ -11,6 +18,8 @@ interface UseAuthCallbackOptions {
   error?: string | null;
   errorCode?: string | null;
   errorDescription?: string | null;
+  generation?: ServerGeneration;
+  callbackUrl?: string;
 }
 
 export interface OAuthCallbackParams {
@@ -23,11 +32,26 @@ export interface OAuthCallbackParams {
   errorDescription: string | null;
 }
 
+const SERVER_AUTH_REDIRECT_PARAM = 'readest-server';
+
+const getCallbackQuery = (url: string) =>
+  new URLSearchParams(url.match(/^[^?#]*\?([^#]*)/)?.[1] ?? '');
+
+export function bindAuthRedirect(url: string, generation: ServerGeneration) {
+  if (!generation.authStorageId) return url;
+  const separator = url.includes('?') ? '&' : '?';
+  return `${url}${separator}${SERVER_AUTH_REDIRECT_PARAM}=${encodeURIComponent(generation.authStorageId)}`;
+}
+
+export function isAuthRedirectForGeneration(url: string, generation: ServerGeneration) {
+  return getCallbackQuery(url).get(SERVER_AUTH_REDIRECT_PARAM) === generation.authStorageId;
+}
+
 // OAuth callbacks may carry data in the URL fragment (implicit flow tokens) or
 // the query string (provider/GoTrue errors), so we read from both.
 export function parseOAuthCallbackUrl(url: string): OAuthCallbackParams {
   const hashParams = new URLSearchParams(url.match(/#(.*)/)?.[1] ?? '');
-  const queryParams = new URLSearchParams(url.match(/\?([^#]*)/)?.[1] ?? '');
+  const queryParams = getCallbackQuery(url);
   const getParam = (key: string) => hashParams.get(key) ?? queryParams.get(key);
   return {
     accessToken: getParam('access_token'),
@@ -41,32 +65,15 @@ export function parseOAuthCallbackUrl(url: string): OAuthCallbackParams {
 }
 
 const APP_AUTH_STORAGE_KEYS = ['token', 'refresh_token', 'user', 'lastRedirectAt'] as const;
-const SUPABASE_AUTH_STORAGE_KEY_PATTERN = /^sb-.+-auth-token$/;
-
 export const clearStoredAuthSession = () => {
   if (typeof window === 'undefined') return;
 
   for (const key of APP_AUTH_STORAGE_KEYS) {
-    localStorage.removeItem(key);
-  }
-
-  for (const key of Object.keys(localStorage)) {
-    if (SUPABASE_AUTH_STORAGE_KEY_PATTERN.test(key)) {
-      localStorage.removeItem(key);
-    }
+    localStorage.removeItem(getAppAuthStorageKey(key));
   }
 };
 
-export const clearAuthSessionForServerChange = async () => {
-  try {
-    await supabase.auth.signOut();
-  } catch {
-    // Best-effort: local auth state still must be cleared when changing servers.
-  } finally {
-    clearStoredAuthSession();
-    resetSupabaseClientCache();
-  }
-};
+subscribeBeforeServerSwitch(clearStoredAuthSession);
 
 export function handleAuthCallback({
   accessToken,
@@ -76,8 +83,17 @@ export function handleAuthCallback({
   type,
   next = '/',
   error,
+  generation = getServerGeneration(),
+  callbackUrl,
 }: UseAuthCallbackOptions) {
   async function finalizeSession() {
+    if (!isServerGenerationCurrent(generation)) return;
+    if (
+      callbackUrl &&
+      process.env['NEXT_PUBLIC_APP_PLATFORM'] === 'tauri' &&
+      !isAuthRedirectForGeneration(callbackUrl, generation)
+    )
+      return;
     if (error) {
       navigate('/auth/error');
       return;
@@ -88,10 +104,12 @@ export function handleAuthCallback({
       return;
     }
 
-    const { error: err } = await supabase.auth.setSession({
+    const auth = getSupabaseClient().auth;
+    const { error: err } = await auth.setSession({
       access_token: accessToken,
       refresh_token: refreshToken,
     });
+    if (!isServerGenerationCurrent(generation)) return;
 
     if (err) {
       console.error('Error setting session:', err);
@@ -101,7 +119,8 @@ export function handleAuthCallback({
 
     const {
       data: { user },
-    } = await supabase.auth.getUser();
+    } = await auth.getUser();
+    if (!isServerGenerationCurrent(generation)) return;
     if (user) {
       login(accessToken, user);
       if (type === 'recovery') {
@@ -115,5 +134,9 @@ export function handleAuthCallback({
     }
   }
 
-  finalizeSession();
+  void finalizeSession().catch((error: unknown) => {
+    if (!isServerGenerationCurrent(generation)) return;
+    console.error('Error completing sign-in:', error);
+    navigate('/auth/error');
+  });
 }

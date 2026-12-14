@@ -1,5 +1,6 @@
 import { mergeBookshelfStates, migrateBookshelfSettings } from '@/services/bookshelves/state';
 import { readPendingBookshelves } from '@/services/bookshelves/journal';
+import { getStoredAppUser } from '@/services/appAuthStorage';
 import { FileSystem } from '@/types/system';
 import { LibrarySecondarySortByType, ReadSettings, SystemSettings } from '@/types/settings';
 import { DEFAULT_HIGHLIGHT_COLORS, UserHighlightColor, ViewSettings } from '@/types/book';
@@ -179,9 +180,9 @@ export async function loadSettings(ctx: Context): Promise<SystemSettings> {
   migrateLibraryThenSort(settings);
   // Recover this account's durable edits offline without refreshing its token.
   // Other accounts' edits stay in the journal until their owner signs in.
-  const user = JSON.parse(localStorage.getItem('user') || '{}') as { id?: string };
+  const user = getStoredAppUser();
   for (const row of readPendingBookshelves()) {
-    if (row.user_id && row.user_id !== user.id) continue;
+    if (row.user_id && row.user_id !== user?.id) continue;
     settings.bookshelves = mergeBookshelfStates(settings.bookshelves, {
       rows: { [row.replica_id]: row },
     });

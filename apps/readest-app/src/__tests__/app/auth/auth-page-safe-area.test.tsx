@@ -13,12 +13,12 @@ vi.mock('@/context/AuthContext', () => ({
 }));
 
 vi.mock('@/utils/supabase', () => ({
-  supabase: {
+  getSupabaseClient: () => ({
     auth: {
       onAuthStateChange: () => ({ data: { subscription: { unsubscribe: vi.fn() } } }),
       signOut: vi.fn(),
     },
-  },
+  }),
 }));
 
 vi.mock('@/context/EnvContext', () => ({
@@ -68,7 +68,7 @@ vi.mock('next/image', () => ({
   },
 }));
 
-vi.mock('@tauri-apps/plugin-deep-link', () => ({ onOpenUrl: vi.fn() }));
+vi.mock('@tauri-apps/plugin-deep-link', () => ({ onOpenUrl: vi.fn().mockResolvedValue(vi.fn()) }));
 vi.mock('@fabianlars/tauri-plugin-oauth', () => ({
   start: vi.fn().mockResolvedValue(12345),
   cancel: vi.fn(),
@@ -78,7 +78,7 @@ vi.mock('@fabianlars/tauri-plugin-oauth', () => ({
 vi.mock('@tauri-apps/plugin-opener', () => ({ openUrl: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn().mockResolvedValue('false') }));
 vi.mock('@tauri-apps/api/window', () => ({
-  getCurrentWindow: () => ({ listen: vi.fn() }),
+  getCurrentWindow: () => ({ listen: vi.fn().mockResolvedValue(vi.fn()) }),
 }));
 vi.mock('@/app/auth/utils/appleIdAuth', () => ({ getAppleIdAuth: vi.fn() }));
 vi.mock('@/app/auth/utils/nativeAuth', () => ({

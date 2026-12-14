@@ -1,9 +1,17 @@
 import { create } from 'zustand';
+import { pendingBookImports } from '@/services/bookImportChanges';
 import { Book, BookGroupType, ReadingStatus } from '@/types/book';
 import { EnvConfigType, isTauriAppPlatform } from '@/services/environment';
 import { BOOK_UNGROUPED_NAME } from '@/services/constants';
 import { md5Fingerprint } from '@/utils/md5';
 import { isMainAppWindow } from '@/utils/window';
+
+type UpdateBooksOptions = {
+  skipSave?: boolean;
+  requirePersisted?: boolean;
+  assertCurrent?: () => void;
+  original?: ReadonlyMap<string, Book>;
+};
 
 interface LibraryState {
   library: Book[]; // might contain deleted books
@@ -44,7 +52,7 @@ interface LibraryState {
   updateBooks: (
     envConfig: EnvConfigType,
     books: Book[],
-    options?: { skipSave?: boolean },
+    options?: UpdateBooksOptions,
   ) => Promise<void>;
   setCurrentBookshelf: (bookshelf: Book[]) => void;
   refreshGroups: () => void;
@@ -172,43 +180,52 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       hashIndex: buildHashIndex(newLibrary),
       visibleLibrary: newLibrary.filter((b) => !b.deletedAt),
     });
-    await appService.saveLibraryBooks(newLibrary);
+    await appService.saveLibraryBooks(newLibrary, { changedHashes: new Set([book.hash]) });
   },
-  updateBooks: async (
-    envConfig: EnvConfigType,
-    books: Book[],
-    options?: { skipSave?: boolean },
-  ) => {
+  updateBooks: async (envConfig: EnvConfigType, books: Book[], options?: UpdateBooksOptions) => {
     if (!books?.length) return;
 
     // Hardening: if a caller (e.g. /send, the inbox drainer) hits us before
     // `setLibrary` has populated the store, merging against the empty
     // in-memory array would persist `books` as the *entire* library and
     // clobber whatever is on disk. Load the real library first.
-    let { library } = get();
-    const { libraryLoaded, refreshGroups } = get();
+    const { libraryLoaded } = get();
     if (!libraryLoaded) {
       const appService = await envConfig.getAppService();
-      library = await appService.loadLibraryBooks();
-      set({
-        library,
-        libraryLoaded: true,
-        hashIndex: buildHashIndex(library),
-        visibleLibrary: library.filter((b) => !b.deletedAt),
-      });
+      const loaded = await appService.loadLibraryBooks();
+      options?.assertCurrent?.();
+      if (!get().libraryLoaded) get().setLibrary(loaded);
     }
 
-    const newLibrary = Array.from(new Map([...library, ...books].map((b) => [b.hash, b])).values());
-    set({
-      library: newLibrary,
-      hashIndex: buildHashIndex(newLibrary),
-      visibleLibrary: newLibrary.filter((b) => !b.deletedAt),
-    });
-    refreshGroups();
-
-    if (!options?.skipSave) {
+    // Only the changed hashes belong to this save. Passing an entire snapshot
+    // would let a queued writer undo an unrelated replacement or tombstone.
+    if (options?.requirePersisted) {
       const appService = await envConfig.getAppService();
-      await appService.saveLibraryBooks(newLibrary);
+      options.assertCurrent?.();
+      await appService.saveLibraryBooks(books, {
+        requirePersisted: true,
+        assertCurrent: options.assertCurrent,
+        original: options.original,
+      });
+    }
+    // Rebase even after a successful write: a different book may have been
+    // edited or added while the filesystem was busy.
+    const latest = new Map(get().library.map((book) => [book.hash, book]));
+    const changes = new Map<string, Book>();
+    for (const book of books) {
+      for (const retired of pendingBookImports.get(book)?.retired ?? []) {
+        if (retired.deletedAt) changes.set(retired.hash, retired);
+      }
+      changes.set(book.hash, book);
+    }
+    for (const [hash, book] of changes) latest.set(hash, book);
+    const newLibrary = [...latest.values()];
+    get().setLibrary(newLibrary);
+    if (!options?.skipSave && !options?.requirePersisted) {
+      const appService = await envConfig.getAppService();
+      await appService.saveLibraryBooks(newLibrary, {
+        changedHashes: new Set(changes.keys()),
+      });
     }
   },
 

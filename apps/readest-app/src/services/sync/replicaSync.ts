@@ -5,6 +5,11 @@ import { ReplicaSyncClient } from '@/libs/replicaSyncClient';
 import { eventDispatcher, markSettled, onSettled } from '@/utils/event';
 import i18n from '@/i18n/i18n';
 import { ReplicaSyncManager, type CursorStore } from './replicaSyncManager';
+import {
+  getServerGeneration,
+  isServerGenerationCurrent,
+  subscribeBeforeServerSwitch,
+} from '@/services/runtimeConfig';
 
 const REPLICA_SYNC_READY_EVENT = 'replica-sync-ready';
 
@@ -24,6 +29,8 @@ export interface ReplicaSyncContext {
 }
 
 let instance: ReplicaSyncContext | null = null;
+
+subscribeBeforeServerSwitch(() => instance?.manager.resetServerState());
 
 /**
  * Subscribe to be notified when `initReplicaSync` completes. Used by
@@ -77,9 +84,11 @@ export const initReplicaSync = (opts: ReplicaSyncInitOpts): ReplicaSyncContext =
     cursorStore: opts.cursorStore,
     prepareRow: async (row) => {
       if (row.kind !== 'bookshelf') return row;
+      const generation = getServerGeneration();
       const { getUserID } = await import('@/utils/access');
       const { isSyncCategoryEnabled } = await import('./syncCategories');
       if (!isSyncCategoryEnabled('bookshelf') || row.user_id !== (await getUserID())) return null;
+      if (!isServerGenerationCurrent(generation)) return null;
       // The journal keeps the original stamps so LWW still orders by edit time,
       // but the server rejects a whole batch whose row-level stamp is more than
       // a minute off its clock — which would wedge every push after an offline

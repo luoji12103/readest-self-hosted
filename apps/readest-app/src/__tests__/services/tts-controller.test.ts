@@ -2330,6 +2330,47 @@ describe('TTSController', () => {
     expect(playbackSignals).toHaveLength(1);
   });
 
+  test.each([
+    'play',
+    'preload',
+  ])('withdraws Readest %s during asynchronous preprocessing on a server switch', async (stage) => {
+    const { clearCustomServerConfig, saveCustomServerConfig } = await import(
+      '@/services/customServerConfig'
+    );
+    await controller.initViewTTS(0);
+    controller.ttsClient = controller.ttsReadestClient;
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    controller.preprocessCallback = async (ssml) => {
+      started.resolve();
+      await release.promise;
+      return ssml;
+    };
+    const readest = vi.spyOn(controller.ttsClient, 'speak').mockImplementation(async function* () {
+      yield { code: 'end' } as TTSMessageEvent;
+    });
+    const done = Promise.withResolvers<void>();
+    const pending =
+      stage === 'play'
+        ? controller.speak('<speak>A</speak>', true, done.resolve).then(() => done.promise)
+        : controller.preloadNextSSML(1);
+    await started.promise;
+    const url = 'https://b.example.test';
+    try {
+      saveCustomServerConfig({ serverBaseUrl: url, apiBaseUrl: url, fetchedAt: 1 });
+      release.resolve();
+      await pending;
+      expect(readest).not.toHaveBeenCalled();
+      expect(controller.state).toBe('stopped');
+      const fresh = Promise.withResolvers<void>();
+      await controller.speak('<speak>B</speak>', true, fresh.resolve);
+      await fresh.promise;
+      expect(readest).toHaveBeenCalledWith('<speak>B</speak>', expect.anything());
+    } finally {
+      clearCustomServerConfig();
+    }
+  });
+
   describe('preloadSSML', () => {
     test('does nothing when ssml is undefined', async () => {
       await controller.preloadSSML(undefined, new AbortController().signal);

@@ -1,28 +1,32 @@
+import { readFileSync } from 'node:fs';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { User, AuthError } from '@supabase/supabase-js';
 
 // Mock supabase before importing the module under test
 const mockSetSession = vi.fn();
 const mockGetUser = vi.fn();
-const mockSignOut = vi.fn();
-const mockResetSupabaseClientCache = vi.fn();
 
 vi.mock('@/utils/supabase', () => ({
-  supabase: {
+  getSupabaseClient: () => ({
     auth: {
       setSession: (...args: unknown[]) => mockSetSession(...args),
       getUser: () => mockGetUser(),
-      signOut: () => mockSignOut(),
     },
-  },
-  resetSupabaseClientCache: () => mockResetSupabaseClientCache(),
+  }),
 }));
 
 import {
-  clearAuthSessionForServerChange,
+  bindAuthRedirect,
   handleAuthCallback,
+  isAuthRedirectForGeneration,
   parseOAuthCallbackUrl,
 } from '@/helpers/auth';
+import {
+  clearCustomServerConfig,
+  getServerGeneration,
+  saveCustomServerConfig,
+  setCustomServerConfigStorageAdapter,
+} from '@/services/customServerConfig';
 
 describe('parseOAuthCallbackUrl', () => {
   it('should extract error params from a failed deeplink callback', () => {
@@ -88,14 +92,14 @@ describe('handleAuthCallback', () => {
     mockNavigate = vi.fn<(path: string) => void>();
     mockSetSession.mockReset();
     mockGetUser.mockReset();
-    mockSignOut.mockReset();
-    mockResetSupabaseClientCache.mockReset();
     window.localStorage.clear();
+    setCustomServerConfigStorageAdapter(null);
     vi.spyOn(console, 'error').mockImplementation(() => {});
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   it('should navigate to /auth/error when error is present', async () => {
@@ -296,24 +300,110 @@ describe('handleAuthCallback', () => {
     });
   });
 
-  it('clears app and Supabase auth storage when changing servers', async () => {
-    mockSignOut.mockResolvedValue(undefined);
+  it('clears app auth storage when changing servers and preserves other local data', () => {
     window.localStorage.setItem('token', 'access-token');
     window.localStorage.setItem('refresh_token', 'refresh-token');
     window.localStorage.setItem('user', '{"id":"user-123"}');
     window.localStorage.setItem('lastRedirectAt', '123');
-    window.localStorage.setItem('sb-readest-auth-token', '{"access_token":"old"}');
     window.localStorage.setItem('unrelated', 'keep');
 
-    await clearAuthSessionForServerChange();
+    saveCustomServerConfig({
+      serverBaseUrl: 'https://new.example.com',
+      apiBaseUrl: 'https://new.example.com',
+      fetchedAt: 1,
+    });
 
-    expect(mockSignOut).toHaveBeenCalledTimes(1);
-    expect(mockResetSupabaseClientCache).toHaveBeenCalledTimes(1);
     expect(window.localStorage.getItem('token')).toBeNull();
     expect(window.localStorage.getItem('refresh_token')).toBeNull();
     expect(window.localStorage.getItem('user')).toBeNull();
     expect(window.localStorage.getItem('lastRedirectAt')).toBeNull();
-    expect(window.localStorage.getItem('sb-readest-auth-token')).toBeNull();
     expect(window.localStorage.getItem('unrelated')).toBe('keep');
+  });
+
+  it('allows both native GoTrue redirects in Docker while binding callbacks to the active server', () => {
+    const env = readFileSync('../../docker/.env.example', 'utf8');
+    const rules = env.match(/^ADDITIONAL_REDIRECT_URLS=(.*)$/m)?.[1]?.split(',');
+    const bare = 'readest://auth-callback';
+    expect(bindAuthRedirect(bare, getServerGeneration())).toBe(bare);
+    expect(rules).toContain(bare);
+    const server = 'https://custom.example.test';
+    saveCustomServerConfig({ serverBaseUrl: server, apiBaseUrl: server, fetchedAt: 1 });
+    for (const reset of [false, true]) {
+      if (reset) clearCustomServerConfig();
+      const generation = getServerGeneration();
+      const redirect = bindAuthRedirect(bare, generation);
+      expect(redirect).toMatch(/^readest:\/\/auth-callback\?readest-server=[a-f0-9-]+$/);
+      // GoTrue uses gobwas/glob: escape the literal query separator, wildcard only the UUID.
+      expect(rules).toContain(redirect.replace('?', '\\?').replace(generation.authStorageId!, '*'));
+      expect(isAuthRedirectForGeneration(`${redirect}#access_token=example`, generation)).toBe(
+        true,
+      );
+      expect(isAuthRedirectForGeneration(bare, generation)).toBe(false);
+    }
+  });
+
+  it('rejects a delayed Tauri OAuth callback from a previous server, even without its original generation in memory', async () => {
+    vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
+    const activate = (url: string) =>
+      saveCustomServerConfig({ serverBaseUrl: url, apiBaseUrl: url, fetchedAt: 1 });
+    activate('https://old.example.com');
+    const callbackUrl = `${bindAuthRedirect('readest://auth-callback', getServerGeneration())}#access_token=old-token&refresh_token=old-refresh`;
+    activate('https://new.example.com');
+    setCustomServerConfigStorageAdapter(null);
+
+    handleAuthCallback({
+      ...parseOAuthCallbackUrl(callbackUrl),
+      next: '/',
+      callbackUrl,
+      login: mockLogin,
+      navigate: mockNavigate,
+    });
+
+    expect(mockSetSession).not.toHaveBeenCalled();
+    expect(mockLogin).not.toHaveBeenCalled();
+    expect(mockNavigate).not.toHaveBeenCalled();
+
+    const currentUrl = bindAuthRedirect('readest://auth-callback', getServerGeneration());
+    mockSetSession.mockResolvedValue({ error: null });
+    mockGetUser.mockResolvedValue({ data: { user: fakeUser } });
+    handleAuthCallback({
+      callbackUrl: currentUrl,
+      accessToken: 'new-token',
+      refreshToken: 'new-refresh',
+      login: mockLogin,
+      navigate: mockNavigate,
+    });
+    await vi.waitFor(() => expect(mockLogin).toHaveBeenCalledWith('new-token', fakeUser));
+    expect(mockSetSession).toHaveBeenCalledExactlyOnceWith({
+      access_token: 'new-token',
+      refresh_token: 'new-refresh',
+    });
+  });
+
+  it('discards an OAuth session result that finishes after switching servers', async () => {
+    let completeSignIn!: (value: { error: null }) => void;
+    const signIn = new Promise<{ error: null }>((resolve) => {
+      completeSignIn = resolve;
+    });
+    mockSetSession.mockReturnValue(signIn);
+    handleAuthCallback({
+      accessToken: 'old-token',
+      refreshToken: 'old-refresh',
+      login: mockLogin,
+      navigate: mockNavigate,
+    });
+    expect(mockSetSession).toHaveBeenCalledTimes(1);
+
+    saveCustomServerConfig({
+      serverBaseUrl: 'https://new.example.com',
+      apiBaseUrl: 'https://new.example.com',
+      fetchedAt: 1,
+    });
+    completeSignIn({ error: null });
+    await signIn;
+
+    expect(mockGetUser).not.toHaveBeenCalled();
+    expect(mockLogin).not.toHaveBeenCalled();
+    expect(mockNavigate).not.toHaveBeenCalled();
   });
 });

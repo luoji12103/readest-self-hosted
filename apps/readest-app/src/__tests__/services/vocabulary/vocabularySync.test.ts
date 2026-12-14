@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  getCustomServerConfigStorageKey,
+  getServerGeneration,
+  isServerGenerationCurrent,
+  setCustomServerConfigStorageAdapter,
+} from '@/services/customServerConfig';
+import {
   pullVocabulary,
   pushVocabulary,
   syncVocabulary,
@@ -11,6 +17,11 @@ import { useSettingsStore } from '@/store/settingsStore';
 import type { VocabularyRow } from '@/services/vocabulary/wire';
 import type { SystemSettings } from '@/types/settings';
 import type { AppService } from '@/types/system';
+
+vi.mock('@/utils/access', () => ({
+  getAccessToken: async () => 'test-access-token',
+  getUserID: async () => 'u1',
+}));
 
 const row = (
   key: string,
@@ -57,7 +68,103 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe('vocabulary sync before a storage event from another window', () => {
+  const key = getCustomServerConfigStorageKey();
+  const cursor = 'readest_vocabulary_sync_cursor_v1';
+  const switchElsewhere = () => {
+    const old = getServerGeneration();
+    const url = 'https://b.example.test';
+    localStorage.setItem(
+      key,
+      JSON.stringify({ serverBaseUrl: url, apiBaseUrl: url, authStorageId: 'b', fetchedAt: 1 }),
+    );
+    expect(old.signal.aborted).toBe(false);
+    expect(isServerGenerationCurrent(old)).toBe(false);
+  };
+
+  beforeEach(() => {
+    vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
+    vi.stubGlobal('__READEST_RUNTIME_CONFIG', { apiBaseUrl: 'https://a.example.test' });
+  });
+
+  afterEach(() => {
+    localStorage.removeItem(key);
+    localStorage.removeItem(cursor);
+    setCustomServerConfigStorageAdapter(null);
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it('discards a stale pull without saving words or a cursor', async () => {
+    const writeFile = vi.fn();
+    await useVocabularyStore.getState().load({ writeFile } as unknown as AppService);
+    const started = Promise.withResolvers<void>();
+    const response = Promise.withResolvers<Response>();
+    vi.stubGlobal('fetch', () => {
+      started.resolve();
+      return response.promise;
+    });
+    const pending = syncVocabulary();
+    await started.promise;
+    switchElsewhere();
+    response.resolve(Response.json({ rows: [row('older', '2026-12-01T00:00:00Z')] }));
+    await pending;
+    window.dispatchEvent(new StorageEvent('storage', { storageArea: localStorage, key }));
+    expect(getServerGeneration().authStorageId).toBe('b');
+    expect(useVocabularyStore.getState().entries).toEqual({});
+    expect(writeFile).not.toHaveBeenCalled();
+    expect(localStorage.getItem(cursor)).toBeNull();
+  });
+
+  it('does not move the cursor if the switch happens while saving the page', async () => {
+    const deps = makeDeps({ pull: async () => [row('older', '2026-12-01T00:00:00Z')] });
+    const writeFile = vi.fn().mockImplementationOnce(async () => switchElsewhere());
+    await useVocabularyStore.getState().load({ writeFile } as unknown as AppService);
+    await pullVocabulary(deps);
+    expect(writeFile).toHaveBeenCalledOnce();
+    expect(deps.getCursor()).toBeNull();
+  });
+
+  it('keeps local edits dirty and ignores a stale push response', async () => {
+    const id = useVocabularyStore.getState().ensureEntry('local', 'en');
+    const deps = makeDeps({
+      push: async () => {
+        switchElsewhere();
+        return { rows: [row('older', '2026-12-01T00:00:00Z')], rejected: [] };
+      },
+    });
+    await pushVocabulary(deps);
+    const { entries } = useVocabularyStore.getState();
+    expect(entries[id]?.dirty).toBe(true);
+    expect(entries['en:older']).toBeUndefined();
+  });
+});
+
 describe('pullVocabulary', () => {
+  it('discards a page from the previous server before applying words or advancing its cursor', async () => {
+    const { saveCustomServerConfig, clearCustomServerConfig } = await import(
+      '@/services/customServerConfig'
+    );
+    let finish!: (rows: VocabularyRow[]) => void;
+    const deps = makeDeps({
+      pull: () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    });
+    const pending = pullVocabulary(deps);
+    try {
+      const url = 'https://vocabulary-b.example.test';
+      await saveCustomServerConfig({ serverBaseUrl: url, apiBaseUrl: url, fetchedAt: 1 });
+      finish([row('old-server', '2026-11-03T00:00:01.000Z')]);
+      await pending;
+      expect(useVocabularyStore.getState().entries).toEqual({});
+      expect(deps.getCursor()).toBeNull();
+    } finally {
+      await clearCustomServerConfig();
+    }
+  });
+
   it('pages until a short page, applies rows and keeps the last row as the cursor', async () => {
     const pages = [
       [row('a', '2026-11-03T00:00:01.000Z'), row('b', '2026-11-03T00:00:02.000Z')],

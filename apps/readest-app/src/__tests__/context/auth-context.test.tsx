@@ -2,7 +2,7 @@ import { describe, test, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, cleanup, act } from '@testing-library/react';
 
 vi.mock('@/utils/supabase', () => ({
-  supabase: {
+  getSupabaseClient: () => ({
     auth: {
       onAuthStateChange: vi.fn(() => ({
         data: { subscription: { unsubscribe: vi.fn() } },
@@ -10,7 +10,7 @@ vi.mock('@/utils/supabase', () => ({
       refreshSession: vi.fn().mockResolvedValue(undefined),
       signOut: vi.fn().mockResolvedValue(undefined),
     },
-  },
+  }),
 }));
 
 vi.mock('posthog-js', () => ({

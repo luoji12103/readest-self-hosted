@@ -47,7 +47,9 @@ describe('saveBookMetadataEdit (#6584)', () => {
     const saved = useLibraryStore.getState().library[0]!;
     expect(saved.tags).toEqual(['read']);
     expect(saved.title).toBe('New Title');
-    expect(appService.saveLibraryBooks).toHaveBeenCalledWith([saved]);
+    expect(appService.saveLibraryBooks).toHaveBeenCalledWith([saved], {
+      changedHashes: new Set([saved.hash]),
+    });
   });
 
   test('edits the library entry, not the stale snapshot the reader holds', async () => {

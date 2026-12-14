@@ -5,6 +5,10 @@ import type { TTSController } from '@/services/tts/TTSController';
 import type { DownloadChapter } from '@/services/tts/downloadChapters';
 import type { SectionDownloadProgress } from '@/services/tts/TTSDownloader';
 import { SpeechSynthesisFatalError } from '@/services/tts/providers/types';
+import {
+  saveCustomServerConfig,
+  setCustomServerConfigStorageAdapter,
+} from '@/services/customServerConfig';
 
 const QUEUE_KEY = 'readest_tts_download_queue';
 
@@ -70,8 +74,65 @@ describe('TTSDownloadManager', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+    setCustomServerConfigStorageAdapter(null);
     useTTSDownloadStore.setState({ items: {} });
     localStorage.clear();
+  });
+
+  test('a server switch drops chapter retries and parked rows, including after restart', async () => {
+    vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const activate = (url: string) =>
+      saveCustomServerConfig({ serverBaseUrl: url, apiBaseUrl: url, fetchedAt: 1 });
+    activate('https://a.example.test');
+    const { downloader, controller } = makeController();
+    downloader.download.mockRejectedValueOnce(new Error('offline'));
+    const manager = new TTSDownloadManager();
+    manager.attachController('book', () => controller);
+    manager.queueChapter('book', chapter('a', 0, 1));
+    manager.queueChapter('parked', chapter('b', 1, 2));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(useTTSDownloadStore.getState().items['book:a']?.retries).toBe(1);
+    const persisted = localStorage.getItem(QUEUE_KEY)!;
+    activate('https://b.example.test');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(downloader.download).toHaveBeenCalledTimes(1);
+    expect(useTTSDownloadStore.getState().items).toEqual({});
+
+    // A cold WebView may still see the old queue when it first loads B.
+    localStorage.setItem(QUEUE_KEY, persisted);
+    const restarted = new TTSDownloadManager();
+    restarted.attachController('parked', () => controller);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(downloader.download).toHaveBeenCalledTimes(1);
+    restarted.queueChapter('parked', chapter('b', 1, 2));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(downloader.download).toHaveBeenCalledTimes(2);
+  });
+
+  test('aborts an active chapter on switch without blocking a new download of the same chapter', async () => {
+    vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { downloader, controller } = makeController();
+    const pending = Promise.withResolvers<void>();
+    downloader.download.mockReturnValueOnce(pending.promise);
+    const manager = new TTSDownloadManager();
+    manager.attachController('book', () => controller);
+    manager.queueChapter('book', chapter('a', 0, 1));
+    await vi.advanceTimersByTimeAsync(0);
+    const signal = downloader.download.mock.calls[0]![2] as AbortSignal;
+    const url = 'https://b.example.test';
+    saveCustomServerConfig({ serverBaseUrl: url, apiBaseUrl: url, fetchedAt: 1 });
+    expect(signal.aborted).toBe(true);
+    manager.queueChapter('book', chapter('a', 0, 1));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(downloader.download).toHaveBeenCalledTimes(2);
+    pending.resolve();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(useTTSDownloadStore.getState().items).toEqual({});
+    expect(downloader.download).toHaveBeenCalledTimes(2);
   });
 
   test('processes queued chapters in order, one at a time', async () => {

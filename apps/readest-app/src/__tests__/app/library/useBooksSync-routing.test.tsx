@@ -23,7 +23,7 @@ import type { Book } from '@/types/book';
  */
 
 const appService = vi.hoisted(() => ({
-  saveLibraryBooks: vi.fn(async () => {}),
+  saveLibraryBooks: vi.fn(async (_books: Book[]) => {}),
   generateCoverImageUrl: vi.fn(async () => 'blob:cover'),
   downloadBookCovers: vi.fn(async (_books: Book[]) => {}),
 }));
@@ -104,7 +104,7 @@ beforeEach(() => {
   useLibraryStore.setState({ library: [], libraryLoaded: true, isSyncing: false });
 });
 
-describe('useBooksSync cover download failures', () => {
+describe('useBooksSync cover handling', () => {
   const makeBook = (overrides: Partial<Book> = {}): Book =>
     ({
       hash: 'book-1',
@@ -116,6 +116,39 @@ describe('useBooksSync cover download failures', () => {
       uploadedAt: 100,
       ...overrides,
     }) as Book;
+
+  it('does not publish a book whose cover finishes after switching servers', async () => {
+    const { getServerGeneration, saveCustomServerConfig, clearCustomServerConfig } = await import(
+      '@/services/customServerConfig'
+    );
+    vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
+    const generation = getServerGeneration();
+    const cover = Promise.withResolvers<string>();
+    appService.generateCoverImageUrl.mockReturnValueOnce(cover.promise);
+    useLibraryStore.getState().setLibrary([makeBook({ hash: 'local' })]);
+    syncState.syncedBooks = [makeBook({ hash: 'from-a' })];
+    const { unmount } = renderHook(() => useBooksSync());
+    try {
+      await waitFor(() => expect(appService.generateCoverImageUrl).toHaveBeenCalledOnce());
+      syncState.syncedBooks = null;
+      const url = 'https://b.example.test';
+      act(() => saveCustomServerConfig({ serverBaseUrl: url, apiBaseUrl: url, fetchedAt: 1 }));
+      expect(generation.signal.aborted).toBe(true);
+      await act(async () => {
+        cover.resolve('blob:from-a');
+        await cover.promise;
+      });
+      const { library, visibleLibrary, hashIndex } = useLibraryStore.getState();
+      expect(library.map((book) => book.hash)).toEqual(['local']);
+      expect(visibleLibrary).toEqual(library);
+      expect([...hashIndex.keys()]).toEqual(['local']);
+      expect(appService.saveLibraryBooks).not.toHaveBeenCalled();
+    } finally {
+      unmount();
+      clearCustomServerConfig();
+      vi.unstubAllEnvs();
+    }
+  });
 
   it('merges metadata despite a failed cover refresh and retries the cover on the next sync', async () => {
     useLibraryStore.setState({
@@ -150,6 +183,41 @@ describe('useBooksSync cover download failures', () => {
     expect(appService.downloadBookCovers).toHaveBeenCalledTimes(2);
   });
 
+  it('shows completed batches and preserves edits made while later covers are waiting', async () => {
+    const gate = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<void>();
+    const local = makeBook({ hash: 'local', title: 'old', updatedAt: 1, coverDownloadedAt: 1 });
+    useLibraryStore.getState().setLibrary([local]);
+    syncState.syncedBooks = [
+      { ...local, title: 'updated', updatedAt: 10 },
+      ...Array.from({ length: 11 }, (_, i) => makeBook({ hash: `cloud-${i}` })),
+    ];
+    appService.downloadBookCovers.mockImplementation(async (books) => {
+      if (books.some((b) => b.hash === 'cloud-10')) {
+        ready.resolve();
+        await gate.promise;
+      }
+    });
+    renderHook(() => useBooksSync());
+    await act(async () => {
+      await ready.promise;
+    });
+    const first = useLibraryStore.getState().visibleLibrary;
+    await act(async () => {
+      useLibraryStore
+        .getState()
+        .setLibrary(
+          first.map((book) => (book.hash === 'local' ? { ...book, title: 'edited' } : book)),
+        );
+      gate.resolve();
+      await gate.promise;
+    });
+    expect(first).toHaveLength(11);
+    expect(first[0]?.title).toBe('updated');
+    expect(useLibraryStore.getState().visibleLibrary).toHaveLength(12);
+    expect(useLibraryStore.getState().getBookByHash('local')?.title).toBe('edited');
+  });
+
   it('adds new books and continues later batches when a cover batch fails', async () => {
     syncState.syncedBooks = Array.from({ length: 11 }, (_, index) =>
       makeBook({ hash: `book-${index + 1}` }),
@@ -161,7 +229,8 @@ describe('useBooksSync cover download failures', () => {
     expect(useLibraryStore.getState().library[0]?.hash).toBe('book-1');
     expect(useLibraryStore.getState().library[0]?.coverDownloadedAt).toBeFalsy();
     expect(useLibraryStore.getState().isSyncing).toBe(false);
-    expect(appService.saveLibraryBooks).toHaveBeenCalled();
+    expect(appService.saveLibraryBooks).toHaveBeenCalledTimes(2);
+    expect(appService.saveLibraryBooks.mock.calls.map(([books]) => books.length)).toEqual([10, 1]);
     expect(appService.downloadBookCovers).toHaveBeenCalledTimes(2);
   });
 });

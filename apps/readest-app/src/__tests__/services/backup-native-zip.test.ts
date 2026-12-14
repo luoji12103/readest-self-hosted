@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Book } from '@/types/book';
-import type { AppService, FileItem } from '@/types/system';
+import { saveLibraryBooks } from '@/services/libraryService';
+import type { AppService, FileItem, FileSystem } from '@/types/system';
 
 /**
  * #6291: on Android every byte of a backup or restore crossed the Tauri IPC
@@ -374,6 +375,25 @@ describe('restoreFromBackupZip on Tauri', () => {
       expect.anything(),
       { overwrite: true },
     );
+  });
+
+  it('restores a locally deleted book from a live backup into the durable shelf', async () => {
+    const deleted = makeBook({ hash: LIVE_HASH, deletedAt: Date.now() + 60_000 });
+    const files = new Map([['library.json', JSON.stringify([deleted])]]);
+    const fs = {
+      readFile: async (path: string) => files.get(path),
+      writeFile: async (path: string, _base: string, data: string) => {
+        files.set(path, data);
+      },
+    } as unknown as FileSystem;
+    const service: AppService = {
+      ...appService,
+      loadLibraryBooks: async () => [{ ...deleted }],
+      saveLibraryBooks: (books, options) => saveLibraryBooks(fs, books, options),
+    };
+    await restoreFromBackupZip(service, new Blob());
+    const rows = JSON.parse(files.get('library.json')!) as Book[];
+    expect(rows.find((book) => book.hash === LIVE_HASH)?.deletedAt).toBeNull();
   });
 
   it('imports an orphan whose library row is soft-deleted', async () => {

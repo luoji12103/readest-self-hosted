@@ -4,12 +4,12 @@ import { AuthProvider, useAuth } from '@/context/AuthContext';
 
 const { refreshSession } = vi.hoisted(() => ({ refreshSession: vi.fn() }));
 vi.mock('@/utils/supabase', () => ({
-  supabase: {
+  getSupabaseClient: () => ({
     auth: {
       refreshSession,
       onAuthStateChange: () => ({ data: { subscription: { unsubscribe: vi.fn() } } }),
     },
-  },
+  }),
 }));
 vi.mock('posthog-js', () => ({ default: { identify: vi.fn() } }));
 afterEach(cleanup);

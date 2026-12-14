@@ -46,22 +46,30 @@ export const DEFAULT_MAX_ITEMS_PER_PASS = 5;
 export async function drainInbox(
   deps: InboxDrainerDeps,
   maxItems: number = DEFAULT_MAX_ITEMS_PER_PASS,
+  signal?: AbortSignal,
 ): Promise<DrainResult> {
   let processed = 0;
   let failed = 0;
 
   for (let i = 0; i < maxItems; i++) {
+    if (signal?.aborted) break;
     const item = await deps.claimItem();
-    if (!item) break;
+    if (!item || signal?.aborted) break;
 
     const heartbeat = setInterval(() => {
-      void deps.renewClaim(item.id);
+      void deps.renewClaim(item.id).catch((error: unknown) => {
+        if (!signal?.aborted) console.warn('Inbox lease renewal failed:', error);
+      });
     }, LEASE_RENEW_INTERVAL_MS);
+    const stopHeartbeat = () => clearInterval(heartbeat);
+    signal?.addEventListener('abort', stopHeartbeat, { once: true });
 
     try {
       const file = await deps.resolvePayload(item);
+      if (signal?.aborted) break;
       await deps.importItem(file, item);
-      clearInterval(heartbeat);
+      if (signal?.aborted) break;
+      stopHeartbeat();
       await deps.completeItem(item.id);
       if (deps.deletePayload) {
         // The book is already imported; a failed cleanup only leaves an
@@ -74,9 +82,13 @@ export async function drainInbox(
       }
       processed++;
     } catch (err) {
-      clearInterval(heartbeat);
+      if (signal?.aborted) break;
+      stopHeartbeat();
       await deps.failItem(item.id, err instanceof Error ? err.message : String(err));
       failed++;
+    } finally {
+      stopHeartbeat();
+      signal?.removeEventListener('abort', stopHeartbeat);
     }
   }
 

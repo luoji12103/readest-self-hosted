@@ -1,8 +1,10 @@
+import { getServerGeneration, subscribeBeforeServerSwitch } from '@/services/customServerConfig';
+import { checkAbort, fetchForServer } from '@/utils/serverFetch';
 import { getAPIBaseUrl } from '@/services/environment';
 import { stubTranslation as _ } from '@/utils/misc';
 import { ErrorCodes, TranslationProvider } from '../types';
 import { UserPlan } from '@/types/quota';
-import { getSubscriptionPlan, getTranslationQuota } from '@/utils/access';
+import { getAccessToken, getSubscriptionPlan, getTranslationQuota } from '@/utils/access';
 import { normalizeToShortLang } from '@/utils/lang';
 import { saveDailyUsage } from '../dailyUsage';
 
@@ -46,6 +48,15 @@ export const deeplProvider: TranslationProvider = {
     token?: string | null,
     useCache: boolean = false,
   ): Promise<string[]> => {
+    const { signal } = getServerGeneration();
+    // Reader translation queues can retain a token supplied by the old auth context.
+    if (
+      token &&
+      process.env['NEXT_PUBLIC_APP_PLATFORM'] === 'tauri' &&
+      token !== (await getAccessToken())
+    ) {
+      throw new Error('Translation session changed');
+    }
     const authRequired = deeplProvider.authRequired;
 
     const headers: Record<string, string> = {
@@ -72,10 +83,16 @@ export const deeplProvider: TranslationProvider = {
 
     const quota = getTranslationQuota(userPlan);
     try {
-      const response = await fetch(getDeepLApiEndpoint(), { method: 'POST', headers, body });
+      const response = await fetchForServer(signal, getDeepLApiEndpoint(), {
+        method: 'POST',
+        headers,
+        body,
+        redirect: 'error',
+      });
 
       if (!response.ok) {
         const data = await response.json();
+        checkAbort(signal);
         if (data && data.error && data.error === ErrorCodes.DAILY_QUOTA_EXCEEDED) {
           saveDailyUsage(quota);
           deeplProvider.quotaExceeded = true;
@@ -85,6 +102,7 @@ export const deeplProvider: TranslationProvider = {
       }
 
       const data = await response.json();
+      checkAbort(signal);
       if (!data || !data.translations) {
         throw new Error('Invalid response from translation service');
       }
@@ -105,3 +123,8 @@ export const deeplProvider: TranslationProvider = {
     }
   },
 };
+
+subscribeBeforeServerSwitch(({ external }) => {
+  deeplProvider.quotaExceeded = false;
+  if (!external) localStorage.removeItem('translationDailyUsage');
+});

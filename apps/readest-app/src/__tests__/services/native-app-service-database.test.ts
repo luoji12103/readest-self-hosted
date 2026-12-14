@@ -131,3 +131,29 @@ describe('NativeAppService.openDatabase', () => {
     expect(created).toBeLessThan(opened);
   });
 });
+
+describe('Native library index discovery', () => {
+  test('does not mistake a metadata I/O error for an empty library', async () => {
+    const { nativeFileSystem } = await import('@/services/nativeAppService');
+    const { saveLibraryBooks } = await import('@/services/libraryService');
+    const { readTextFile, stat, writeTextFile } = await import('@tauri-apps/plugin-fs');
+    vi.mocked(writeTextFile).mockClear();
+    vi.mocked(readTextFile).mockRejectedValueOnce('Input/output error (os error 5)');
+    vi.mocked(stat).mockRejectedValueOnce('Input/output error (os error 5)');
+    await expect(saveLibraryBooks(nativeFileSystem, [])).rejects.toMatch(/os error 5/);
+    expect(writeTextFile).not.toHaveBeenCalled();
+  });
+
+  test('can create an index when native metadata confirms both paths are missing', async () => {
+    const { nativeFileSystem } = await import('@/services/nativeAppService');
+    const { saveLibraryBooks } = await import('@/services/libraryService');
+    const { readTextFile, stat, writeTextFile } = await import('@tauri-apps/plugin-fs');
+    vi.mocked(writeTextFile).mockClear();
+    for (const code of [2, 3]) {
+      vi.mocked(readTextFile).mockRejectedValueOnce(`Missing path (os error ${code})`);
+      vi.mocked(stat).mockRejectedValueOnce(`Missing path (os error ${code})`);
+    }
+    await saveLibraryBooks(nativeFileSystem, []);
+    expect(writeTextFile).toHaveBeenCalledTimes(2);
+  });
+});

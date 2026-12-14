@@ -13,19 +13,19 @@ import {
   CustomServerConfigError,
   fetchPublicClientConfig,
   getCustomServerConfigStorageKey,
+  getServerGeneration,
+  isServerGenerationCurrent,
   loadCustomServerConfig,
   normalizeServerBaseUrl,
   resolveCustomServerConfig,
   saveCustomServerConfig,
   setCustomServerConfigStorageAdapter,
+  subscribeBeforeServerSwitch,
+  subscribeServerSwitch,
+  subscribeServerSwitchCleanup,
 } from '@/services/customServerConfig';
 import * as customServerConfigModule from '@/services/customServerConfig';
-
-const clearAuthSessionForServerChangeMock = vi.fn();
-
-vi.mock('@/helpers/auth', () => ({
-  clearAuthSessionForServerChange: () => clearAuthSessionForServerChangeMock(),
-}));
+import { getRuntimeConfig } from '@/services/runtimeConfig';
 
 const makeMemoryStorage = () => {
   const values = new Map<string, string>();
@@ -97,7 +97,6 @@ describe('customServerConfig', () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'web');
-    clearAuthSessionForServerChangeMock.mockReset();
     tauriFetchMock.mockReset();
     setCustomServerConfigStorageAdapter(null);
   });
@@ -475,6 +474,8 @@ describe('customServerConfig', () => {
         'https://supabase.example.com/auth/v1/settings',
         expect.objectContaining({
           method: 'GET',
+          redirect: 'error',
+          maxRedirections: 0,
           headers: expect.objectContaining({
             apikey: anonJwt,
             Authorization: `Bearer ${anonJwt}`,
@@ -598,11 +599,10 @@ describe('customServerConfig', () => {
       expect(loadCustomServerConfig()).toBeNull();
     });
 
-    test('resets session when saving a different server with resetSession', async () => {
+    test('invalidates the old generation before publishing a different server', () => {
       const storage = makeMemoryStorage();
       setCustomServerConfigStorageAdapter(storage);
-
-      await saveCustomServerConfig({
+      saveCustomServerConfig({
         serverBaseUrl: 'https://old.example.com',
         apiBaseUrl: 'https://old.example.com',
         supabaseUrl: 'https://old-supabase.example.com',
@@ -610,25 +610,44 @@ describe('customServerConfig', () => {
         fetchedAt: 1,
       });
 
-      await saveCustomServerConfig(
-        {
-          serverBaseUrl: 'https://new.example.com',
-          apiBaseUrl: 'https://new.example.com',
-          supabaseUrl: 'https://new-supabase.example.com',
-          supabaseAnonKey: 'new-anon-key',
-          fetchedAt: 2,
-        },
-        { resetSession: true },
-      );
+      const generation = getServerGeneration();
+      const calls: unknown[] = [];
+      const stopCleanup = subscribeServerSwitchCleanup(() => {
+        calls.push(['cleanup', loadCustomServerConfig()?.serverBaseUrl, generation.signal.aborted]);
+      });
+      const stopBefore = subscribeBeforeServerSwitch(() => {
+        calls.push(['detach', loadCustomServerConfig()?.serverBaseUrl, generation.signal.aborted]);
+      });
+      const stopAfter = subscribeServerSwitch(() => {
+        calls.push([
+          'attach',
+          loadCustomServerConfig()?.serverBaseUrl,
+          getServerGeneration().signal.aborted,
+        ]);
+      });
 
-      expect(clearAuthSessionForServerChangeMock).toHaveBeenCalledTimes(1);
+      saveCustomServerConfig({
+        serverBaseUrl: 'https://new.example.com',
+        apiBaseUrl: 'https://new.example.com',
+        supabaseUrl: 'https://new-supabase.example.com',
+        supabaseAnonKey: 'new-anon-key',
+        fetchedAt: 2,
+      });
+      stopCleanup();
+      stopBefore();
+      stopAfter();
+      expect(calls).toEqual([
+        ['detach', 'https://old.example.com', true],
+        ['cleanup', 'https://old.example.com', true],
+        ['attach', 'https://new.example.com', false],
+      ]);
     });
 
     test.each([
       ['API URL', { apiBaseUrl: 'https://new-api.example.com' }],
       ['Supabase URL', { supabaseUrl: 'https://new-supabase.example.com' }],
       ['Supabase key', { supabaseAnonKey: 'new-public-key' }],
-    ])('resets session when the effective %s changes', async (_label, changedFields) => {
+    ])('resets session when the effective %s changes', (_label, changedFields) => {
       const storage = makeMemoryStorage();
       setCustomServerConfigStorageAdapter(storage);
       const original = {
@@ -638,18 +657,15 @@ describe('customServerConfig', () => {
         supabaseAnonKey: 'public-key',
         fetchedAt: 1,
       };
-      await saveCustomServerConfig(original);
-      clearAuthSessionForServerChangeMock.mockClear();
+      saveCustomServerConfig(original);
+      const generation = getServerGeneration();
+      saveCustomServerConfig({ ...original, ...changedFields, fetchedAt: 2 });
 
-      await saveCustomServerConfig(
-        { ...original, ...changedFields, fetchedAt: 2 },
-        { resetSession: true },
-      );
-
-      expect(clearAuthSessionForServerChangeMock).toHaveBeenCalledTimes(1);
+      expect(generation.signal.aborted).toBe(true);
+      expect(getServerGeneration().authStorageId).not.toBe(generation.authStorageId);
     });
 
-    test('does not reset session when the effective config is unchanged', async () => {
+    test('does not reset session when the effective config is unchanged', () => {
       const storage = makeMemoryStorage();
       setCustomServerConfigStorageAdapter(storage);
       const config = {
@@ -659,28 +675,67 @@ describe('customServerConfig', () => {
         supabaseAnonKey: 'public-key',
         fetchedAt: 1,
       };
-      await saveCustomServerConfig(config);
-      clearAuthSessionForServerChangeMock.mockClear();
+      saveCustomServerConfig(config);
+      const generation = getServerGeneration();
 
-      await saveCustomServerConfig({ ...config, fetchedAt: 2 }, { resetSession: true });
+      saveCustomServerConfig({ ...config, fetchedAt: 2 });
 
-      expect(clearAuthSessionForServerChangeMock).not.toHaveBeenCalled();
+      expect(getServerGeneration()).toBe(generation);
     });
 
-    test('resets session when clearing an active custom server config', async () => {
+    test('resets session when clearing an active custom server config', () => {
       const storage = makeMemoryStorage();
       setCustomServerConfigStorageAdapter(storage);
 
-      await saveCustomServerConfig({
+      saveCustomServerConfig({
         serverBaseUrl: 'https://readest.example.com',
         apiBaseUrl: 'https://readest.example.com',
         fetchedAt: 1,
       });
-      clearAuthSessionForServerChangeMock.mockClear();
+      const generation = getServerGeneration();
 
-      await clearCustomServerConfig({ resetSession: true });
+      clearCustomServerConfig();
 
-      expect(clearAuthSessionForServerChangeMock).toHaveBeenCalledTimes(1);
+      expect(generation.signal.aborted).toBe(true);
+      expect(getServerGeneration().authStorageId).not.toBe(generation.authStorageId);
+      expect(loadCustomServerConfig()).toBeNull();
+    });
+
+    test('keeps runtime config and lifecycle ordered across WebViews', () => {
+      vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
+      const key = getCustomServerConfigStorageKey();
+      const oldConfig = {
+        serverBaseUrl: 'https://old.example.com',
+        apiBaseUrl: 'https://old.example.com',
+        fetchedAt: 1,
+        authStorageId: 'old',
+      };
+      localStorage.setItem(key, JSON.stringify(oldConfig));
+      const generation = getServerGeneration();
+      const transitions: unknown[] = [];
+      const stopBefore = subscribeBeforeServerSwitch(({ external }) => {
+        transitions.push([external, getRuntimeConfig()?.apiBaseUrl, generation.signal.aborted]);
+      });
+      const stopAfter = subscribeServerSwitch(() => {
+        transitions.push([getRuntimeConfig()?.apiBaseUrl, getServerGeneration().authStorageId]);
+      });
+
+      const newUrl = 'https://new.example.com';
+      localStorage.setItem(
+        key,
+        JSON.stringify({ ...oldConfig, apiBaseUrl: newUrl, authStorageId: 'new' }),
+      );
+      expect(isServerGenerationCurrent(generation)).toBe(false);
+      expect(getRuntimeConfig()?.apiBaseUrl).toBe(oldConfig.apiBaseUrl);
+      window.dispatchEvent(new StorageEvent('storage', { key, storageArea: localStorage }));
+
+      stopBefore();
+      stopAfter();
+      localStorage.removeItem(key);
+      expect(transitions).toEqual([
+        [true, oldConfig.apiBaseUrl, true],
+        [newUrl, 'new'],
+      ]);
     });
   });
 });

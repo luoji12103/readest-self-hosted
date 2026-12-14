@@ -1,3 +1,5 @@
+import { v4 as uuidv4 } from 'uuid';
+import { isTauriAppPlatform } from '@/services/environment';
 import type { AppService } from '@/types/system';
 import type { DatabaseService, DatabaseRow } from '@/types/database';
 import { DEFAULT_STATS_TRACKING_CONFIG } from '@/types/statistics';
@@ -14,11 +16,24 @@ interface BookRow extends DatabaseRow {
   pages: number;
 }
 
-type CursorKey = 'push' | 'pull' | 'bookorbit-push' | `grimmory-push:${string}`;
+type CursorKey =
+  | 'push'
+  | 'pull'
+  | `readest:${string}:push`
+  | `readest:${string}:pull`
+  | 'bookorbit-push'
+  | `grimmory-push:${string}`;
+
+type PushData = { events: PageStatEvent[]; books: StatBook[] };
+type PushOwner = { server: string; userId: string };
+type PushGuard = () => Promise<boolean>;
 
 // Readest caps one page visit at this, so a longer event spans several pages
 // (a CrossPoint session recorded in whole percents) and says nothing about pace.
 const MAX_PAGE_SECONDS = DEFAULT_STATS_TRACKING_CONFIG.maxEventSeconds;
+
+const PUSH_CURSOR = `SELECT MAX(value) AS value FROM readest_stat_sync_state
+                     WHERE key = 'push' OR key GLOB 'readest:*:push'`;
 
 /**
  * Per-tab singleton open promise. OPFS permits only ONE access handle per file
@@ -42,16 +57,125 @@ function bindLifecycle(): void {
   });
 }
 
+type Statements = Pick<DatabaseService, 'select'> & {
+  execute(sql: string, params: (number | string)[], isCurrent?: PushGuard): Promise<unknown>;
+};
+
+const isNestedBegin = (error: unknown) =>
+  String(error).includes('cannot start a transaction within a transaction');
+
+async function waitForConnection<T>(acquire: () => Promise<T>): Promise<T> {
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    try {
+      return await acquire();
+    } catch (error) {
+      // Only retry a nested BEGIN. Never roll back the other window's work.
+      if (Date.now() >= deadline || !isNestedBegin(error)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+}
+
+// The native plugin holds its connection mutex through a whole batch, including
+// BEGIN and COMMIT. A delayed IPC reply therefore never holds a transaction.
+function localStatements(db: DatabaseService): Statements {
+  const changes = async () => (await db.select<{ n: number }>('SELECT total_changes() AS n'))[0]!.n;
+  return {
+    async select<T extends DatabaseRow>(sql: string, params?: unknown[]) {
+      // The empty batch can only start outside a transaction. Check the shared
+      // connection's change count in the SELECT itself: a pull that wrote after
+      // the sample (even if later rolled back) must not return rows over IPC.
+      for (;;) {
+        const before = await changes();
+        await waitForConnection(() => db.batch([]));
+        const rows = await db.select<T>(`SELECT * FROM (${sql}) WHERE total_changes() = ?`, [
+          ...(params ?? []),
+          before,
+        ]);
+        // Distinguish an empty result from a rejected snapshot.
+        if (rows.length || before === (await changes())) return rows;
+      }
+    },
+    execute(sql, params, isCurrent) {
+      // batch has no bind API. Only these fixed SQL templates use '?' slots.
+      let i = 0;
+      const statement = sql.replaceAll('?', () => {
+        const value = params[i++]!;
+        return typeof value === 'number' ? String(value) : `'${value.replaceAll("'", "''")}'`;
+      });
+      return waitForConnection(async () => {
+        if (!isCurrent || (await isCurrent())) await db.batch([statement]);
+      });
+    },
+  };
+}
+
 /**
  * Typed wrapper over the KOReader-compatible `statistics.db`. All identity is
  * keyed on `book_hash` (= Book.hash); the local autoincrement `id_book` never
  * leaves this class.
  */
 export class StatisticsDb {
-  // Serializes applyRemoteEvents so two concurrent pulls can't nest BEGINs.
-  private applyRemoteLock: Promise<void> = Promise.resolve();
+  private queue: Promise<void> = Promise.resolve();
 
   private constructor(private readonly db: DatabaseService) {}
+
+  // All native WebViews share one connection per path. The plugin serializes
+  // individual calls, so hold the same origin-wide lock from BEGIN to rollback
+  // or commit. In particular, a push must not see rows that could roll back.
+  private async withLock<T>(task: () => Promise<T>): Promise<T> {
+    const locks = globalThis.navigator?.locks;
+    if (locks) return locks.request('readest-statistics.db', task);
+    const previous = this.queue;
+    let release!: () => void;
+    this.queue = new Promise<void>((resolve) => (release = resolve));
+    await previous;
+    try {
+      return await task();
+    } finally {
+      release();
+    }
+  }
+
+  private withAccess<T>(task: (db: Statements) => Promise<T>): Promise<T> {
+    return this.withLock(() =>
+      task(
+        isTauriAppPlatform() && !globalThis.navigator?.locks ? localStatements(this.db) : this.db,
+      ),
+    );
+  }
+
+  // The tracker has already drained its events. If another window's pull
+  // outlasts the connection deadline, yield the queue and replay this local
+  // upsert after a pause. A rejected BEGIN never ran the blocked statement.
+  private async record<T>(task: (db: Statements) => Promise<T>): Promise<T> {
+    for (;;) {
+      try {
+        return await this.withAccess(task);
+      } catch (error) {
+        if (!isTauriAppPlatform() || globalThis.navigator?.locks || !isNestedBegin(error))
+          throw error;
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+    }
+  }
+
+  private async transaction<T>(task: () => Promise<T>, isCurrent = () => true): Promise<T> {
+    await waitForConnection(() => this.db.execute('BEGIN'));
+    try {
+      const result = await task();
+      await this.db.execute(isCurrent() ? 'COMMIT' : 'ROLLBACK');
+      return result;
+    } catch (error) {
+      await this.db.execute('ROLLBACK');
+      throw error;
+    }
+  }
+
+  private read<T extends DatabaseRow>(sql: string, params?: unknown[]): Promise<T[]> {
+    return this.withAccess((db) => db.select<T>(sql, params));
+  }
 
   /** Production entry point — opens + migrates statistics.db (per-tab singleton). */
   static async open(appService: AppService): Promise<StatisticsDb> {
@@ -81,7 +205,7 @@ export class StatisticsDb {
    * WAL back to 0 B. We call this when the tab is hidden so the WAL stays bounded.
    */
   async checkpoint(): Promise<void> {
-    await this.db.execute('PRAGMA wal_checkpoint(TRUNCATE)');
+    await this.withLock(() => this.db.execute('PRAGMA wal_checkpoint(TRUNCATE)'));
   }
 
   /** Checkpoint, close the underlying connection, and reset the singleton. */
@@ -95,36 +219,45 @@ export class StatisticsDb {
     sharedDb = null;
   }
 
-  async upsertBook(book: StatBook): Promise<number> {
-    const existing = await this.db.select<BookRow>(`SELECT id FROM book WHERE md5 = ? LIMIT 1`, [
+  upsertBook(book: StatBook): Promise<number> {
+    return this.record((db) => this.upsertBookUnlocked(book, db));
+  }
+
+  private async upsertBookUnlocked(book: StatBook, db: Statements = this.db): Promise<number> {
+    const existing = await db.select<BookRow>(`SELECT id FROM book WHERE md5 = ? LIMIT 1`, [
       book.bookMd5,
     ]);
     if (existing[0]) {
       // md5 is the identity; keep the latest title/authors (LWW, matches server stat_books).
-      await this.db.execute(`UPDATE book SET title = ?, authors = ? WHERE id = ?`, [
+      await db.execute(`UPDATE book SET title = ?, authors = ? WHERE id = ?`, [
         book.title,
         book.authors,
         existing[0].id,
       ]);
       return existing[0].id;
     }
-    await this.db.execute(
+    await db.execute(
       `INSERT INTO book (title, authors, md5, notes, last_open, highlights, pages, total_read_time, total_read_pages)
        VALUES (?, ?, ?, 0, 0, 0, 0, 0, 0)
        ON CONFLICT(title, authors, md5) DO NOTHING`,
       [book.title, book.authors, book.bookMd5],
     );
-    const rows = await this.db.select<BookRow>(`SELECT id FROM book WHERE md5 = ? LIMIT 1`, [
+    const rows = await db.select<BookRow>(`SELECT id FROM book WHERE md5 = ? LIMIT 1`, [
       book.bookMd5,
     ]);
     return rows[0]!.id;
   }
 
-  async insertPageEvent(
+  insertPageEvent(idBook: number, e: Omit<PageStatEvent, 'bookMd5'>): Promise<void> {
+    return this.record((db) => this.insertPageEventUnlocked(idBook, e, db));
+  }
+
+  private async insertPageEventUnlocked(
     idBook: number,
-    e: { page: number; startTime: number; duration: number; totalPages: number },
+    e: Omit<PageStatEvent, 'bookMd5'>,
+    db: Statements = this.db,
   ): Promise<void> {
-    await this.db.execute(
+    await db.execute(
       `INSERT INTO page_stat_data (id_book, page, start_time, duration, total_pages)
        VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(id_book, page, start_time)
@@ -133,8 +266,15 @@ export class StatisticsDb {
     );
   }
 
-  async recomputeBookTotals(idBook: number): Promise<void> {
-    await this.db.execute(
+  recomputeBookTotals(idBook: number): Promise<void> {
+    return this.record((db) => this.recomputeBookTotalsUnlocked(idBook, db));
+  }
+
+  private async recomputeBookTotalsUnlocked(
+    idBook: number,
+    db: Statements = this.db,
+  ): Promise<void> {
+    await db.execute(
       `UPDATE book SET
          total_read_time  = COALESCE((SELECT SUM(duration) FROM page_stat_data WHERE id_book = ?), 0),
          total_read_pages = COALESCE((SELECT COUNT(DISTINCT page) FROM page_stat_data WHERE id_book = ?), 0),
@@ -154,7 +294,7 @@ export class StatisticsDb {
    */
   async getMedianPageDurationSecs(idBook: number): Promise<number | null> {
     const PAGE_THRESHOLD = 5;
-    const rows = await this.db.select<{ duration: number }>(
+    const rows = await this.read<{ duration: number }>(
       `SELECT duration
          FROM page_stat_data
          WHERE id_book = ? AND duration <= ?
@@ -173,7 +313,7 @@ export class StatisticsDb {
 
   /** Load shelf paces in one query, using the same last-50 sample as book labels. */
   async getMedianPageDurationsSecs(): Promise<Record<string, number>> {
-    const rows = await this.db.select<{ md5: string; duration: number }>(
+    const rows = await this.read<{ md5: string; duration: number }>(
       `SELECT md5, duration FROM (
          SELECT b.md5, p.duration,
            ROW_NUMBER() OVER (PARTITION BY p.id_book ORDER BY p.start_time DESC, p.page DESC) AS recency
@@ -204,14 +344,14 @@ export class StatisticsDb {
    * instead of trusting SQL `localtime` to know the host's time zone.
    */
   async getQuarterHourDurations(): Promise<{ quarter: number; seconds: number }[]> {
-    return this.db.select<{ quarter: number; seconds: number }>(
+    return this.read<{ quarter: number; seconds: number }>(
       `SELECT start_time / 900 AS quarter, SUM(duration) AS seconds
        FROM page_stat_data GROUP BY quarter ORDER BY quarter`,
     );
   }
 
   async getReadingTotals(): Promise<{ seconds: number; books: number; pages: number }> {
-    const rows = await this.db.select<{ seconds: number; books: number; pages: number }>(
+    const rows = await this.read<{ seconds: number; books: number; pages: number }>(
       `SELECT COALESCE(SUM(duration), 0) AS seconds,
               COUNT(DISTINCT id_book) AS books,
               COUNT(DISTINCT id_book || '-' || page) AS pages
@@ -221,7 +361,7 @@ export class StatisticsDb {
   }
 
   async getBookByMd5(md5: string): Promise<BookRow | null> {
-    const rows = await this.db.select<BookRow>(`SELECT * FROM book WHERE md5 = ? LIMIT 1`, [md5]);
+    const rows = await this.read<BookRow>(`SELECT * FROM book WHERE md5 = ? LIMIT 1`, [md5]);
     return rows[0] ?? null;
   }
 
@@ -236,21 +376,78 @@ export class StatisticsDb {
       bookMd5,
     ]);
     if (existing[0]) return existing[0].id;
-    return this.upsertBook({ bookMd5, title: bookMd5, authors: '' });
+    return this.upsertBookUnlocked({ bookMd5, title: bookMd5, authors: '' });
   }
 
-  /** Events with start_time > cursor, joined to their md5, for pushing. */
+  /** Reserve the whole backlog before the first POST, including later chunks.
+   * Only this attempt may send the metadata it captured. On retry neither that
+   * snapshot nor the shared book table is authoritative for this account.
+   * Sample the cursor in the INSERT so a concurrent acknowledgment cannot reopen a row.
+   */
+  async prepareReadestPush(owner: PushOwner, isCurrent: PushGuard) {
+    const attempt = uuidv4();
+    await this.withAccess(async (db) => {
+      if (!(await isCurrent())) return;
+      await db.execute(
+        `INSERT INTO readest_stat_pending
+           (server, user_id, attempt, book_hash, title, authors, page, start_time, duration, total_pages)
+         SELECT ?, ?, ?, b.md5, b.title, b.authors, p.page, p.start_time, p.duration, p.total_pages
+         FROM page_stat_data p JOIN book b ON b.id = p.id_book
+         WHERE p.start_time > COALESCE((${PUSH_CURSOR}), 0)
+         ON CONFLICT(book_hash, page, start_time) DO NOTHING`,
+        [owner.server, owner.userId, attempt],
+        isCurrent,
+      );
+    });
+    return (await isCurrent()) ? this.getEventsForPush({ ...owner, attempt }) : null;
+  }
+
+  async acknowledgeReadestPush(
+    owner: PushOwner,
+    ids: number[],
+    through: number,
+    isCurrent: PushGuard,
+  ) {
+    const match = `server = ? AND user_id = ? AND id IN (SELECT value FROM json_each(?))`;
+    const params = [owner.server, owner.userId, JSON.stringify(ids)];
+    await this.withAccess(async (db) => {
+      if (!(await isCurrent())) return;
+      // Advance first: interrupted cleanup can retry but cannot reassign a row.
+      await db.execute(
+        `INSERT INTO readest_stat_sync_state (key, value)
+         SELECT 'push', ? WHERE EXISTS (SELECT 1 FROM readest_stat_pending WHERE ${match})
+         ON CONFLICT(key) DO UPDATE SET value = max(value, excluded.value)`,
+        [through, ...params],
+        isCurrent,
+      );
+      if (!(await isCurrent())) return;
+      await db.execute(`DELETE FROM readest_stat_pending WHERE ${match}`, params, isCurrent);
+    });
+  }
+
+  /** Backup and third-party integrations read the full local stream by time.
+   * Readest retries its own pending rows even below another server's cursor. */
+  getEventsForPush(sinceStartTime: number): Promise<PushData>;
+  getEventsForPush(source: PushOwner & { attempt: string }): Promise<PushData & { ids: number[] }>;
   async getEventsForPush(
-    sinceStartTime: number,
-  ): Promise<{ events: PageStatEvent[]; books: StatBook[] }> {
-    const rows = await this.db.select<DatabaseRow>(
-      `SELECT b.md5 AS bookMd5, b.title AS title, b.authors AS authors,
+    source: number | (PushOwner & { attempt: string }),
+  ): Promise<PushData & { ids?: number[] }> {
+    const rows =
+      typeof source === 'number'
+        ? await this.read<DatabaseRow>(
+            `SELECT b.md5 AS bookMd5, b.title AS title, b.authors AS authors,
               p.page AS page, p.start_time AS startTime, p.duration AS duration, p.total_pages AS totalPages
        FROM page_stat_data p JOIN book b ON b.id = p.id_book
        WHERE p.start_time > ?
        ORDER BY p.start_time ASC`,
-      [sinceStartTime],
-    );
+            [source],
+          )
+        : await this.read<DatabaseRow>(
+            `SELECT id, attempt, book_hash AS bookMd5, title, authors, page, start_time AS startTime,
+              duration, total_pages AS totalPages
+       FROM readest_stat_pending WHERE server = ? AND user_id = ? ORDER BY start_time ASC`,
+            [source.server, source.userId],
+          );
     const events: PageStatEvent[] = rows.map((r) => ({
       bookMd5: String(r['bookMd5']),
       page: Number(r['page']),
@@ -259,8 +456,10 @@ export class StatisticsDb {
       totalPages: Number(r['totalPages']),
     }));
     const bookMap = new Map<string, StatBook>();
+    const retries = new Set<string>();
     for (const r of rows) {
       const md5 = String(r['bookMd5']);
+      if (typeof source !== 'number' && r['attempt'] !== source.attempt) retries.add(md5);
       if (!bookMap.has(md5)) {
         bookMap.set(md5, {
           bookMd5: md5,
@@ -269,52 +468,56 @@ export class StatisticsDb {
         });
       }
     }
-    return { events, books: [...bookMap.values()] };
+    // A new page for a retried hash may still carry another server's title.
+    for (const md5 of retries) bookMap.delete(md5);
+    const result = { events, books: [...bookMap.values()] };
+    return typeof source === 'number'
+      ? result
+      : { ...result, ids: rows.map((r) => Number(r['id'])) };
   }
 
-  async applyRemoteEvents(books: StatBook[], events: PageStatEvent[]): Promise<void> {
+  async applyRemoteEvents(
+    books: StatBook[],
+    events: PageStatEvent[],
+    isCurrent: () => boolean = () => true,
+  ): Promise<void> {
     if (books.length === 0 && events.length === 0) return;
-    // Serialize against other pulls: the statistics connection is shared across
-    // ReadingStatsTracker instances (split view), and a second concurrent pull
-    // would open a BEGIN inside this one's still-open BEGIN ("cannot start a
-    // transaction within a transaction", Sentry READEST-N). The per-op native
-    // lock can't make this multi-statement transaction atomic on its own.
-    const prev = this.applyRemoteLock;
-    let release!: () => void;
-    this.applyRemoteLock = new Promise<void>((resolve) => (release = resolve));
-    await prev;
-    try {
-      // One transaction for the whole pulled batch: a single commit instead of
-      // O(rows) fsyncs, and the apply is atomic (a failed pull leaves no partial
-      // state). Critical when a fresh device backfills tens of thousands of rows.
-      await this.db.execute('BEGIN');
-      try {
+    await this.withLock(async () => {
+      if (!isCurrent()) return;
+      await this.transaction(async () => {
         const idByMd5 = new Map<string, number>();
-        for (const b of books) idByMd5.set(b.bookMd5, await this.upsertBook(b));
+        for (const b of books) {
+          if (!isCurrent()) return;
+          idByMd5.set(b.bookMd5, await this.upsertBookUnlocked(b));
+        }
         // Books referenced only by events (no metadata record) get a placeholder row.
         const touched = new Set<number>();
         for (const e of events) {
+          if (!isCurrent()) return;
           let id = idByMd5.get(e.bookMd5);
           if (id === undefined) {
             id = await this.ensureBookId(e.bookMd5);
             idByMd5.set(e.bookMd5, id);
           }
-          await this.insertPageEvent(id, e);
+          await this.insertPageEventUnlocked(id, e);
           touched.add(id);
         }
-        for (const id of touched) await this.recomputeBookTotals(id);
-        await this.db.execute('COMMIT');
-      } catch (err) {
-        await this.db.execute('ROLLBACK');
-        throw err;
-      }
-    } finally {
-      release();
-    }
+        for (const id of touched) {
+          if (!isCurrent()) return;
+          await this.recomputeBookTotalsUnlocked(id);
+        }
+      }, isCurrent);
+    });
   }
 
   async getCursor(key: CursorKey): Promise<number> {
-    const rows = await this.db.select<{ value: number }>(
+    // Include acknowledgments already written under per-activation keys. Pull
+    // timestamps and the other integrations have independent timelines.
+    if (key === 'push') {
+      const rows = await this.read<{ value: number | null }>(PUSH_CURSOR);
+      return rows[0]?.value ?? 0;
+    }
+    const rows = await this.read<{ value: number }>(
       `SELECT value FROM readest_stat_sync_state WHERE key = ?`,
       [key],
     );
@@ -322,10 +525,13 @@ export class StatisticsDb {
   }
 
   async setCursor(key: CursorKey, value: number): Promise<void> {
-    await this.db.execute(
-      `INSERT INTO readest_stat_sync_state (key, value) VALUES (?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-      [key, value],
+    await this.withAccess((db) =>
+      db.execute(
+        `INSERT INTO readest_stat_sync_state (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value =
+         CASE WHEN excluded.key = 'push' THEN max(value, excluded.value) ELSE excluded.value END`,
+        [key, value],
+      ),
     );
   }
 }

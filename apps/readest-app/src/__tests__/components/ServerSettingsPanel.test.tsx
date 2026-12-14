@@ -56,14 +56,12 @@ beforeEach(() => {
   isTauriAppPlatformMock.mockReset();
   isTauriAppPlatformMock.mockReturnValue(true);
   clearCustomServerConfigMock.mockReset();
-  clearCustomServerConfigMock.mockResolvedValue(undefined);
   createManualCustomServerConfigMock.mockReset();
   createManualCustomServerConfigMock.mockResolvedValue(resolvedConfig);
   loadCustomServerConfigMock.mockReset();
   loadCustomServerConfigMock.mockReturnValue(null);
   resolveCustomServerConfigMock.mockReset();
   saveCustomServerConfigMock.mockReset();
-  saveCustomServerConfigMock.mockResolvedValue(undefined);
 });
 
 afterEach(() => {
@@ -133,6 +131,25 @@ describe('ServerSettingsPanel official Docker compatibility', () => {
     expect(screen.getByLabelText('Supabase anon or publishable key')).toBeTruthy();
   });
 
+  test('does not prefill an old key when probing a different server or Supabase URL', () => {
+    loadCustomServerConfigMock.mockReturnValue(resolvedConfig);
+    render(<ServerSettingsPanel />);
+    openCompatibilityMode();
+    const key = screen.getByLabelText<HTMLInputElement>('Supabase anon or publishable key');
+    expect(key.value).toBe(anonKey);
+    fireEvent.change(screen.getByLabelText('Supabase public URL'), {
+      target: { value: 'https://supa-b.example.invalid' },
+    });
+    expect(key.value).toBe('');
+    fireEvent.change(key, { target: { value: 'key-entered-for-b' } });
+    fireEvent.change(screen.getByLabelText('Server URL'), {
+      target: { value: 'https://server-c.example.invalid' },
+    });
+    expect(key.value).toBe('');
+    expect(screen.getByLabelText<HTMLInputElement>('Supabase public URL').value).toBe('');
+    expect(screen.getByLabelText<HTMLInputElement>('API base URL').value).toBe('');
+  });
+
   test('validates and saves all manual compatibility values', async () => {
     render(<ServerSettingsPanel />);
     enterServerUrl();
@@ -160,9 +177,7 @@ describe('ServerSettingsPanel official Docker compatibility', () => {
         { allowInsecureHttp: false },
       ),
     );
-    expect(saveCustomServerConfigMock).toHaveBeenCalledWith(resolvedConfig, {
-      resetSession: true,
-    });
+    expect(saveCustomServerConfigMock).toHaveBeenCalledWith(resolvedConfig);
   });
 
   test('tests the entered manual values without saving them', async () => {

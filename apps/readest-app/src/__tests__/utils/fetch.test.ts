@@ -124,6 +124,33 @@ describe('fetchWithAuth', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it('only sends a native session to the active API origin and path segment', async () => {
+    vi.stubEnv('NEXT_PUBLIC_APP_PLATFORM', 'tauri');
+    vi.stubEnv('API_BASE_URL', 'https://example.test/b');
+    vi.mocked(getAccessToken).mockResolvedValue('session-b');
+    mockFetch.mockResolvedValue(new Response('OK'));
+
+    for (const url of [
+      'https://other.test/b/api/jobs',
+      'https://example.test/a/api/jobs',
+      'https://example.test/b/api-old/jobs',
+      'https://example.test/b/api/../../a/api/jobs',
+    ]) {
+      await expect(fetchWithAuth(url, {})).rejects.toThrow('different server');
+    }
+    expect(getAccessToken).not.toHaveBeenCalled();
+    expect(mockFetch).not.toHaveBeenCalled();
+
+    for (const path of ['/b/api', '/b/api/jobs?next=/a/api']) {
+      await fetchWithAuth(`https://example.test${path}`, {});
+      expect(mockFetch).toHaveBeenLastCalledWith(
+        `https://example.test${path}`,
+        expect.objectContaining({ headers: { Authorization: 'Bearer session-b' } }),
+      );
+    }
   });
 
   it('throws when not authenticated (no token)', async () => {
@@ -194,4 +221,36 @@ describe('fetchWithAuth', () => {
       'Request failed',
     );
   });
+});
+
+// In older WebViews fetch resolves before body consumption, just as in modern ones.
+it('cancels the streaming body after headers when AbortSignal.any is unavailable', async () => {
+  const { fetchForServer } = await import('@/utils/serverFetch');
+  const any = Object.getOwnPropertyDescriptor(AbortSignal, 'any');
+  Object.defineProperty(AbortSignal, 'any', { configurable: true, value: undefined });
+  try {
+    const server = new AbortController();
+    const caller = new AbortController();
+    const result = await fetchForServer(
+      server.signal,
+      'https://a.example.test/audio',
+      { signal: caller.signal },
+      async (_url, init) =>
+        new Response(
+          new ReadableStream({
+            start(stream) {
+              init?.signal?.addEventListener('abort', () =>
+                stream.error(new Error('stream cancelled')),
+              );
+            },
+          }),
+        ),
+    );
+    const body = result.arrayBuffer();
+    server.abort();
+    await expect(body).rejects.toThrow('stream cancelled');
+  } finally {
+    if (any) Object.defineProperty(AbortSignal, 'any', any);
+    else Reflect.deleteProperty(AbortSignal, 'any');
+  }
 });
